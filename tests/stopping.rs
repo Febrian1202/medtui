@@ -83,6 +83,16 @@ impl Encoding {
         encoding
     }
 
+    #[cfg(unix)]
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        let mut status = None;
+        wait_until("medtui to exit", STOP_LIMIT, || {
+            status = self.child.try_wait().expect("can be polled");
+            status.is_some()
+        });
+        status.expect("has exited")
+    }
+
     fn assert_ffmpeg_stops(&self) {
         wait_until("FFmpeg to stop", STOP_LIMIT, || !is_encoding(&self.part));
     }
@@ -126,8 +136,10 @@ fn next_job_removes_what_a_killed_instance_left_behind() {
     let mut encoding = Encoding::start(compress_a(dir.path()), dir.path());
     encoding.child.kill().expect("killed");
     encoding.child.wait().expect("exits");
-    // On macOS, starting medtui again is what stops the old FFmpeg.
-    if !cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") {
+        // Starting medtui again is what has to stop the old FFmpeg.
+        assert!(is_encoding(&encoding.part), "FFmpeg stopped by itself");
+    } else {
         encoding.assert_ffmpeg_stops();
     }
     assert!(encoding.part.exists(), "nothing to clean up");
@@ -201,7 +213,7 @@ mod unix {
 
             send(signal, encoding.child.id());
 
-            let status = encoding.child.wait().expect("exits");
+            let status = encoding.wait_for_exit();
             assert_eq!(status.code(), Some(code), "{signal}: {status}");
             // Nothing may be left the moment medtui is gone.
             assert!(!is_encoding(&encoding.part), "{signal}: FFmpeg still runs");
@@ -221,7 +233,7 @@ mod unix {
 
         send("INT", encoding.child.id());
 
-        assert_eq!(encoding.child.wait().expect("exits").code(), Some(130));
+        assert_eq!(encoding.wait_for_exit().code(), Some(130));
         assert!(!is_encoding(&encoding.part), "FFmpeg still runs");
         assert_eq!(names(dir.path()), ["a.mp4"]);
     }
@@ -270,6 +282,15 @@ mod unix {
             });
             Self { pty, child, part }
         }
+
+        fn wait_for_exit(child: &mut dyn portable_pty::Child) -> portable_pty::ExitStatus {
+            let mut status = None;
+            wait_until("medtui to exit", STOP_LIMIT, || {
+                status = child.try_wait().expect("can be polled");
+                status.is_some()
+            });
+            status.expect("has exited")
+        }
     }
 
     #[test]
@@ -278,10 +299,15 @@ mod unix {
         long_clip(dir.path(), "a.mp4");
         let mut terminal = Terminal::start(dir.path());
 
+        // Like a real terminal, read what is printed: on macOS, a process can't
+        // finish exiting before that.
+        let mut screen = terminal.pty.master.try_clone_reader().expect("readable");
+        thread::spawn(move || std::io::copy(&mut screen, &mut std::io::sink()));
+
         let mut keyboard = terminal.pty.master.take_writer().expect("pty is writable");
         std::io::Write::write_all(&mut keyboard, b"\x03").expect("pty accepts");
 
-        let status = terminal.child.wait().expect("exits");
+        let status = Terminal::wait_for_exit(&mut *terminal.child);
         assert_eq!(status.exit_code(), 130, "{status}");
         assert!(!is_encoding(&terminal.part), "FFmpeg still runs");
         assert_eq!(names(dir.path()), ["a.mp4"]);
@@ -300,7 +326,7 @@ mod unix {
         drop(pty);
 
         wait_until("FFmpeg to stop", STOP_LIMIT, || !is_encoding(&part));
-        let status = child.wait().expect("exits");
+        let status = Terminal::wait_for_exit(&mut *child);
         assert_eq!(status.exit_code(), 129, "{status}");
         assert_eq!(names(dir.path()), ["a.mp4"]);
     }
