@@ -22,6 +22,6 @@
 ## Belum terbukti
 
 - **Satu tekanan tombol di Windows:** event rilis tombol sudah diabaikan dan diuji dengan event tiruan, tetapi belum dicoba di Windows.
-- **CI:** build, tes, format, dan lint lolos di Linux dan Windows ([run 51273422240](https://github.com/Febrian1202/medtui/actions/runs/51273422240)). Job macOS belum pernah berjalan karena GitHub tidak mendapatkan runner.
+- **CI:** build, tes, format, dan lint lolos di Linux dan Windows ([run 51278734528](https://github.com/Febrian1202/medtui/actions/runs/51278734528)). macOS dikeluarkan sementara dari CI atas keputusan pemilik proyek, karena GitHub dua kali membatalkan job-nya tanpa mendapat runner. Tambahkan lagi `macos-latest` di `ci.yml` sebelum rilis pertama.
 
 Kriteria lain dibuktikan di Linux. Tes pemulihan terminal memakai PTY dan hanya berjalan di Linux dan macOS.
