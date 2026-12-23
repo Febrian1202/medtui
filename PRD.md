@@ -5,13 +5,13 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.6 |
+| **Versi Dokumen** | 1.7 |
 | **Tanggal** | 23 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
 | **Status** | Draft / Blueprint Pengembangan |
 
-Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dan dari versi 1.5 di Lampiran E. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
+Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dan dari versi 1.6 di Lampiran F. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
 
 ## 1. Ringkasan Eksekutif & Tujuan Produk
 
@@ -86,8 +86,8 @@ medtui --preset <nama> [--output-dir <folder>] <file1> [file2...]
 | Exit code | Arti |
 | --- | --- |
 | 0 | Semua job selesai, termasuk yang selesai dengan peringatan |
-| 1 | Ada job yang gagal, atau FFmpeg tidak ditemukan |
-| 2 | Argumen salah |
+| 1 | Ada job yang gagal, termasuk file yang tidak ada, rusak, atau bukan video, atau FFmpeg tidak ditemukan |
+| 2 | Opsi salah, misalnya nama preset tidak dikenal atau folder `--output-dir` tidak ada |
 | 130 | Dihentikan dengan `Ctrl+C` |
 
 **Acceptance criteria**
@@ -657,3 +657,9 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | Bagian | Perubahan |
 | --- | --- |
 | 2.4 | Ukuran unduhan FFmpeg disimpan di kode, bukan diambil dari server, agar tidak ada koneksi sebelum pengguna setuju |
+
+## Lampiran F. Perubahan dari Versi 1.6
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.1.1 | Exit code untuk file bermasalah (1) dan opsi yang salah (2) diperjelas |

@@ -2,8 +2,11 @@
 
 mod app;
 mod event_loop;
+mod format;
+pub mod headless;
 pub mod terminal;
 mod ui;
+mod video;
 mod worker;
 
 use std::io::{self, IsTerminal};

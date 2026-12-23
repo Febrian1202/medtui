@@ -22,6 +22,6 @@
 ## Belum terbukti
 
 - **Satu tekanan tombol di Windows:** event rilis tombol sudah diabaikan dan diuji dengan event tiruan, tetapi belum dicoba di Windows.
-- **CI:** `.github/workflows/ci.yml` sudah ada dan semua langkahnya lolos di Linux secara lokal, tetapi belum pernah berjalan di GitHub Actions.
+- **CI:** build, tes, format, dan lint lolos di Linux dan Windows ([run 51273422240](https://github.com/Febrian1202/medtui/actions/runs/51273422240)). Job macOS belum pernah berjalan karena GitHub tidak mendapatkan runner.
 
 Kriteria lain dibuktikan di Linux. Tes pemulihan terminal memakai PTY dan hanya berjalan di Linux dan macOS.
