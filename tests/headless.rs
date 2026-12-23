@@ -367,3 +367,93 @@ fn wrong_arguments_exit_with_code_2() {
         assert_failure(&output, 2, message);
     }
 }
+
+#[test]
+fn unknown_duration_shows_processed_time_and_size() {
+    let dir = folder();
+    let input = format!("-f lavfi -i testsrc2=s=320x180:d=2 {FAST} -f matroska -live 1");
+    clip(dir.path(), "a.mkv", &input);
+    assert!(probe(&dir.path().join("a.mkv"))["format"]["duration"].is_null());
+
+    let output = compress(dir.path(), &["a.mkv"]);
+
+    assert_result(&output, "a_converted.mp4");
+    let stderr = stderr(&output);
+    let line = stderr.lines().find(|line| line.contains("diproses"));
+    let line = line.unwrap_or_else(|| panic!("no progress: {stderr}"));
+    assert!(line.contains("B  "), "no size: {line}");
+    assert!(!stderr.contains("sisa"), "{stderr}");
+    assert!(!line.contains('%'), "{line}");
+    assert_decodes(&dir.path().join("a_converted.mp4"));
+}
+
+#[test]
+fn cover_art_is_neither_encoded_nor_mistaken_for_the_video() {
+    let dir = folder();
+    clip(
+        dir.path(),
+        "cover.png",
+        "-f lavfi -i testsrc2=s=64x64 -frames:v 1",
+    );
+    // The cover comes first, so picking the first video stream would be wrong.
+    let input = "-f lavfi -i testsrc2=s=320x180:d=1 -i cover.png -map 1 -map 0 -c:v:0 copy \
+         -disposition:v:0 attached_pic -c:v:1 libx264 -preset ultrafast";
+    clip(dir.path(), "a.mp4", input);
+    let song = "-f lavfi -i sine=d=1 -i cover.png -map 0 -map 1 -c:a aac -c:v copy \
+                -disposition:v attached_pic";
+    clip(dir.path(), "lagu.m4a", song);
+
+    assert_result(&compress(dir.path(), &["a.mp4"]), "a_converted.mp4");
+    let result = dir.path().join("a_converted.mp4");
+    assert_eq!(dimensions(&result), (320, 180));
+    assert_eq!(probe(&result)["streams"].as_array().map(Vec::len), Some(1));
+
+    let song = compress(dir.path(), &["lagu.m4a"]);
+    assert_failure(&song, 1, "tidak punya trek video");
+}
+
+/// A folder to use as `PATH`, containing only `ffmpeg`.
+///
+/// Unix only: Windows packages may install launchers that can't be moved.
+#[cfg(unix)]
+fn path_with_only_ffmpeg() -> TempDir {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    let ffmpeg = std::env::split_paths(&path)
+        .map(|folder| folder.join("ffmpeg"))
+        .find(|file| file.is_file())
+        .expect("ffmpeg is on PATH");
+    let dir = folder();
+    std::os::unix::fs::symlink(ffmpeg, dir.path().join("ffmpeg")).expect("linked");
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn result_is_the_same_when_ffprobe_is_missing_or_broken() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = folder();
+    let input = format!("-f lavfi -i testsrc2=s=640x360:d=1 -f lavfi -i sine=d=1 {FAST} -c:a flac");
+    clip(dir.path(), "a.mkv", &input);
+    let convert = |path: Option<&Path>, result: &str| {
+        let mut command = medtui(dir.path(), &["--preset", "fast-1080p", "a.mkv"]);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let output = command.output().expect("medtui starts");
+        assert_result(&output, result);
+        assert!(stderr(&output).contains('%'), "duration is unknown");
+        fs::read(dir.path().join(result)).expect("readable")
+    };
+
+    let expected = convert(None, "a_converted.mp4");
+    let path = path_with_only_ffmpeg();
+    let without = convert(Some(path.path()), "a_converted_1.mp4");
+    let ffprobe = path.path().join("ffprobe");
+    fs::write(&ffprobe, "#!/bin/sh\nexit 1\n").expect("written");
+    fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).expect("executable");
+    let broken = convert(Some(path.path()), "a_converted_2.mp4");
+
+    assert!(without == expected, "result differs without ffprobe");
+    assert!(broken == expected, "result differs with a broken ffprobe");
+}

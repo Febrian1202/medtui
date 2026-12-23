@@ -7,6 +7,8 @@ use std::time::Duration;
 pub(crate) struct Progress {
     /// Length of the output written so far.
     pub(crate) out_time: Option<Duration>,
+    /// Bytes written so far.
+    pub(crate) out_size: Option<u64>,
     /// Encoding speed relative to playback.
     pub(crate) speed: Option<f64>,
 }
@@ -44,6 +46,11 @@ impl ProgressParser {
                     self.current.out_time = Some(Duration::from_micros(micros));
                 }
             }
+            "total_size" => {
+                if let Ok(bytes) = value.parse() {
+                    self.current.out_size = Some(bytes);
+                }
+            }
             "speed" => {
                 if let Some(speed) = value.strip_suffix('x').and_then(|x| x.parse().ok()) {
                     self.current.speed = Some(speed);
@@ -70,6 +77,7 @@ mod tests {
     fn at(seconds: u64, speed: f64) -> Progress {
         Progress {
             out_time: Some(Duration::from_secs(seconds)),
+            out_size: None,
             speed: Some(speed),
         }
     }
@@ -87,6 +95,14 @@ mod tests {
                     out_time_us=1000000\nspeed=2x\nprogress=continue\n\
                     out_time_us=N/A\nspeed=N/A\nprogress=continue\n";
         assert_eq!(parse(text), [Progress::default(), at(1, 2.0), at(1, 2.0)]);
+    }
+
+    #[test]
+    fn output_size_is_kept_until_the_next_number() {
+        let text = "total_size=N/A\nprogress=continue\ntotal_size=87989\nprogress=continue\n\
+                    total_size=N/A\nprogress=end\n";
+        let sizes: Vec<_> = parse(text).iter().map(|block| block.out_size).collect();
+        assert_eq!(sizes, [None, Some(87_989), Some(87_989)]);
     }
 
     #[test]

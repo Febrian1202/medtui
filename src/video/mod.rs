@@ -2,6 +2,7 @@
 
 mod args;
 pub(crate) mod encode;
+mod log;
 pub(crate) mod output;
 pub(crate) mod probe;
 pub(crate) mod progress;

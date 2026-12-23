@@ -1,26 +1,80 @@
-//! Reads video metadata with `ffprobe`.
+//! Reads video metadata with `ffprobe`, or from FFmpeg's log without it.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tokio::process::Command;
 
-use super::{args::file_url, printable, tools::Tools};
+use super::{args::file_url, log::parse_log, printable, tools::Tools};
 
-/// What the app needs to know about a source before encoding it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the app knows about a source before encoding it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Metadata {
     pub(crate) duration: Option<Duration>,
-    /// Whether there is a real video track. Cover art doesn't count.
-    pub(crate) has_video: bool,
-    pub(crate) audio_tracks: usize,
-    pub(crate) subtitle_tracks: usize,
+    /// Streams in the order of their index in the file.
+    pub(crate) streams: Vec<Stream>,
 }
 
-/// Runs `ffprobe` on `source`.
+/// One stream. Properties are `None` if FFmpeg doesn't know them either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Video {
+        codec: Option<String>,
+        pixel_format: Option<String>,
+        /// Width and height as stored, before any rotation.
+        size: Option<(u32, u32)>,
+    },
+    /// A picture attached to the file. Not a video track.
+    CoverArt,
+    Audio {
+        codec: Option<String>,
+        layout: Option<String>,
+    },
+    Subtitle {
+        codec: Option<String>,
+    },
+    /// Data, attachments, and anything else that is never encoded.
+    Other,
+}
+
+impl Metadata {
+    pub(crate) fn has_video(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|stream| matches!(stream, Stream::Video { .. }))
+    }
+
+    pub(crate) fn audio_tracks(&self) -> usize {
+        self.streams
+            .iter()
+            .filter(|stream| matches!(stream, Stream::Audio { .. }))
+            .count()
+    }
+
+    pub(crate) fn subtitle_tracks(&self) -> usize {
+        self.streams
+            .iter()
+            .filter(|stream| matches!(stream, Stream::Subtitle { .. }))
+            .count()
+    }
+}
+
+/// Reads the metadata of `source`.
+///
+/// Prefers `ffprobe`, whose output is made for programs. If it is missing or
+/// fails for any reason, FFmpeg gets to try, and its error is the one reported.
 pub(crate) async fn probe(tools: &Tools, source: &Path) -> anyhow::Result<Metadata> {
-    let output = Command::new(&tools.ffprobe)
+    if let Some(ffprobe) = &tools.ffprobe
+        && let Ok(metadata) = probe_with_ffprobe(ffprobe, source).await
+    {
+        return Ok(metadata);
+    }
+    probe_with_ffmpeg(&tools.ffmpeg, source).await
+}
+
+async fn probe_with_ffprobe(ffprobe: &Path, source: &Path) -> anyhow::Result<Metadata> {
+    let output = Command::new(ffprobe)
         .args(["-v", "error", "-print_format", "json"])
         .args(["-show_format", "-show_streams"])
         .arg(file_url(source))
@@ -30,26 +84,49 @@ pub(crate) async fn probe(tools: &Tools, source: &Path) -> anyhow::Result<Metada
         .await
         .context("ffprobe tidak bisa dijalankan")?;
     if !output.status.success() {
-        let log = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "video tidak bisa dibaca: {}",
-            printable(log.lines().last().unwrap_or("ffprobe gagal tanpa pesan"))
-        );
+        bail!("video tidak bisa dibaca: {}", last_line(&output.stderr));
     }
-    parse(&output.stdout).context("keluaran ffprobe tidak dikenali")
+    parse_json(&output.stdout).context("keluaran ffprobe tidak dikenali")
+}
+
+async fn probe_with_ffmpeg(ffmpeg: &Path, source: &Path) -> anyhow::Result<Metadata> {
+    let output = Command::new(ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-i"])
+        .arg(file_url(source))
+        // The parser can't read a log with colors.
+        .env("AV_LOG_FORCE_NOCOLOR", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("FFmpeg tidak bisa dijalankan")?;
+    // The exit code says nothing: without an output file it is always 1.
+    parse_log(&String::from_utf8_lossy(&output.stderr))
+        .with_context(|| format!("video tidak bisa dibaca: {}", last_line(&output.stderr)))
+}
+
+fn last_line(log: &[u8]) -> String {
+    let log = String::from_utf8_lossy(log);
+    printable(log.trim_end().lines().last().unwrap_or("tidak ada pesan"))
 }
 
 #[derive(Deserialize)]
 struct Report {
     #[serde(default)]
-    streams: Vec<Stream>,
+    streams: Vec<ReportStream>,
     #[serde(default)]
-    format: Format,
+    format: ReportFormat,
 }
 
 #[derive(Deserialize)]
-struct Stream {
+struct ReportStream {
+    index: u32,
     codec_type: Option<String>,
+    codec_name: Option<String>,
+    pix_fmt: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    channel_layout: Option<String>,
     #[serde(default)]
     disposition: Disposition,
 }
@@ -61,75 +138,232 @@ struct Disposition {
 }
 
 #[derive(Default, Deserialize)]
-struct Format {
+struct ReportFormat {
     duration: Option<String>,
 }
 
-impl Report {
-    fn tracks(&self, kind: &str) -> impl Iterator<Item = &Stream> {
-        self.streams
-            .iter()
-            .filter(move |stream| stream.codec_type.as_deref() == Some(kind))
-    }
-}
-
-fn parse(json: &[u8]) -> serde_json::Result<Metadata> {
+fn parse_json(json: &[u8]) -> serde_json::Result<Metadata> {
     let report: Report = serde_json::from_slice(json)?;
+    let streams: BTreeMap<_, _> = report
+        .streams
+        .into_iter()
+        .map(|stream| (stream.index, stream.into()))
+        .collect();
     let seconds = report.format.duration.as_deref();
     Ok(Metadata {
         duration: seconds
             .and_then(|seconds| seconds.parse().ok())
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()),
-        has_video: report
-            .tracks("video")
-            .any(|stream| stream.disposition.attached_pic == 0),
-        audio_tracks: report.tracks("audio").count(),
-        subtitle_tracks: report.tracks("subtitle").count(),
+        streams: streams.into_values().collect(),
     })
+}
+
+impl From<ReportStream> for Stream {
+    fn from(stream: ReportStream) -> Self {
+        match stream.codec_type.as_deref() {
+            Some("video") if stream.disposition.attached_pic != 0 => Self::CoverArt,
+            Some("video") => Self::Video {
+                codec: stream.codec_name,
+                pixel_format: stream.pix_fmt,
+                size: stream.width.zip(stream.height),
+            },
+            Some("audio") => Self::Audio {
+                codec: stream.codec_name,
+                layout: stream.channel_layout,
+            },
+            Some("subtitle") => Self::Subtitle {
+                codec: stream.codec_name,
+            },
+            _ => Self::Other,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{env, fs, process};
+
     use super::*;
 
     #[test]
-    fn counts_tracks_and_reads_the_duration() {
+    fn ffprobe_report_becomes_metadata() {
         let json = br#"{
             "streams": [
-                {"codec_type": "video", "disposition": {"attached_pic": 0}},
-                {"codec_type": "audio"}, {"codec_type": "audio"},
-                {"codec_type": "subtitle"}, {"codec_type": "data"}, {}
+                {"index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p",
+                 "width": 640, "height": 360, "disposition": {"attached_pic": 0}},
+                {"index": 1, "codec_type": "audio", "codec_name": "ac3", "channel_layout": "5.1(side)"},
+                {"index": 2, "codec_type": "audio", "codec_name": "pcm_s16le"},
+                {"index": 3, "codec_type": "subtitle", "codec_name": "subrip"},
+                {"index": 4, "codec_type": "video", "disposition": {"attached_pic": 1}},
+                {"index": 5, "codec_type": "data"}, {"index": 6}
             ],
             "format": {"duration": "2.500000"}
         }"#;
+        let metadata = parse_json(json).expect("valid JSON");
         assert_eq!(
-            parse(json).expect("valid JSON"),
+            metadata,
             Metadata {
                 duration: Some(Duration::from_millis(2500)),
-                has_video: true,
-                audio_tracks: 2,
-                subtitle_tracks: 1,
+                streams: vec![
+                    Stream::Video {
+                        codec: Some("h264".into()),
+                        pixel_format: Some("yuv420p".into()),
+                        size: Some((640, 360)),
+                    },
+                    Stream::Audio {
+                        codec: Some("ac3".into()),
+                        layout: Some("5.1(side)".into()),
+                    },
+                    Stream::Audio {
+                        codec: Some("pcm_s16le".into()),
+                        layout: None,
+                    },
+                    Stream::Subtitle {
+                        codec: Some("subrip".into()),
+                    },
+                    Stream::CoverArt,
+                    Stream::Other,
+                    Stream::Other,
+                ],
             }
         );
+        assert!(metadata.has_video());
+        assert_eq!(metadata.audio_tracks(), 2);
+        assert_eq!(metadata.subtitle_tracks(), 1);
     }
 
     #[test]
     fn cover_art_is_not_a_video_track() {
-        let json = br#"{"streams": [
-            {"codec_type": "audio"},
-            {"codec_type": "video", "disposition": {"attached_pic": 1}}
-        ], "format": {}}"#;
-        let metadata = parse(json).expect("valid JSON");
-        assert!(!metadata.has_video);
-        assert_eq!(metadata.audio_tracks, 1);
+        let metadata = Metadata {
+            duration: None,
+            streams: vec![Stream::CoverArt],
+        };
+        assert!(!metadata.has_video());
     }
 
     #[test]
     fn unusable_durations_are_unknown() {
         for duration in ["N/A", "-1", "NaN", "1e300"] {
-            let json = format!(r#"{{"streams": [], "format": {{"duration": "{duration}"}}}}"#);
-            let metadata = parse(json.as_bytes()).expect("valid JSON");
+            let json = format!(r#"{{"format": {{"duration": "{duration}"}}}}"#);
+            let metadata = parse_json(json.as_bytes()).expect("valid JSON");
             assert_eq!(metadata.duration, None, "{duration}");
         }
+    }
+
+    fn tools() -> Tools {
+        Tools::find(&env::var_os("PATH").expect("PATH is set")).expect("ffmpeg is on PATH")
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime starts")
+            .block_on(future)
+    }
+
+    const VIDEO: &str = "-f lavfi -i testsrc2=s=320x180:d=1";
+    const AUDIO: &str = "-f lavfi -i sine=d=1";
+    const X264: &str = "-c:v libx264 -preset ultrafast";
+
+    // Both readers look at the same real files, so FFmpeg's log format is tested
+    // on every version and OS that runs the tests.
+    #[test]
+    fn both_readers_agree_on_the_media_set() {
+        let clips = [
+            (
+                "portrait.mp4",
+                format!("-f lavfi -i testsrc2=s=180x320:d=1 {X264}"),
+            ),
+            (
+                "odd_444.mkv",
+                format!("-f lavfi -i testsrc2=s=321x181:d=1 {X264} -pix_fmt yuv444p"),
+            ),
+            (
+                "hdr.mkv",
+                format!(
+                    "{VIDEO} -c:v ffv1 -pix_fmt yuv420p10le -color_primaries bt2020 \
+                     -color_trc smpte2084 -colorspace bt2020nc"
+                ),
+            ),
+            (
+                "tracks.mkv",
+                format!(
+                    "{VIDEO} {AUDIO} {AUDIO} -i s.srt -map 0 -map 1 -map 2 -map 3 {X264} \
+                     -c:a:0 aac -c:a:1 flac -c:s srt -metadata:s:a:0 language=ind"
+                ),
+            ),
+            (
+                "surround.mkv",
+                format!("{VIDEO} {AUDIO} -af aformat=channel_layouts=5.1(side) {X264} -c:a ac3"),
+            ),
+            (
+                "mov_text.mp4",
+                format!("{VIDEO} -i s.srt -map 0 -map 1 {X264} -c:s mov_text"),
+            ),
+            (
+                "no_duration.mkv",
+                format!("{VIDEO} {X264} -f matroska -live 1"),
+            ),
+            (
+                "song.m4a",
+                format!(
+                    "{AUDIO} -i cover.png -map 0 -map 1 -c:a aac -c:v copy \
+                     -disposition:v attached_pic"
+                ),
+            ),
+            (
+                "cover.mp4",
+                format!(
+                    "{VIDEO} -i cover.png -map 0 -map 1 -c:v:0 libx264 -preset ultrafast \
+                     -c:v:1 copy -disposition:v:1 attached_pic"
+                ),
+            ),
+            ("broadcast.ts", format!("{VIDEO} {AUDIO} {X264} -c:a mp2")),
+            ("raw.avi", format!("{VIDEO} -c:v rawvideo -pix_fmt bgr24")),
+        ];
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ffmpeg = |name: &str, args: &str| {
+            let status = process::Command::new("ffmpeg")
+                .current_dir(dir.path())
+                .args(["-nostdin", "-v", "error"])
+                .args(args.split_whitespace())
+                .arg(name)
+                .status();
+            assert!(status.expect("ffmpeg starts").success(), "{name}");
+        };
+        let subtitle = "1\n00:00:00,000 --> 00:00:01,000\nhalo\n";
+        fs::write(dir.path().join("s.srt"), subtitle).expect("written");
+        ffmpeg("cover.png", &format!("{VIDEO} -frames:v 1"));
+
+        let tools = tools();
+        let ffprobe = tools.ffprobe.as_deref().expect("ffprobe is on PATH");
+        for (name, args) in clips {
+            ffmpeg(name, &args);
+            let source = dir.path().join(name);
+            let json = block_on(probe_with_ffprobe(ffprobe, &source)).expect(name);
+            let log = block_on(probe_with_ffmpeg(&tools.ffmpeg, &source)).expect(name);
+
+            assert!(!json.streams.is_empty(), "{name}");
+            assert_eq!(log.streams, json.streams, "{name}");
+            // The log is only precise to a hundredth of a second.
+            assert_eq!(log.duration.is_some(), name != "no_duration.mkv", "{name}");
+            match (log.duration, json.duration) {
+                (Some(log), Some(json)) => {
+                    assert!(log.abs_diff(json) <= Duration::from_millis(10), "{name}");
+                }
+                (log, json) => assert_eq!(log, json, "{name}"),
+            }
+        }
+    }
+
+    #[test]
+    fn files_that_are_not_media_fail_with_ffmpegs_reason() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("rusak.mp4");
+        fs::write(&source, "bukan video").expect("written");
+        let error = block_on(probe_with_ffmpeg(&tools().ffmpeg, &source));
+        let error = error.expect_err("there is nothing to read").to_string();
+        assert!(error.contains("Invalid data found"), "{error}");
     }
 }

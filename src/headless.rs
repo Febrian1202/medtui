@@ -6,7 +6,7 @@ use std::{
     env, fs,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, ensure};
@@ -62,7 +62,7 @@ async fn convert(file: &Path, output_dir: Option<&Path>) -> anyhow::Result<PathB
 
     let tools = Tools::find(&env::var_os("PATH").unwrap_or_default())?;
     let metadata = probe(&tools, file).await?;
-    ensure!(metadata.has_video, "file ini tidak punya trek video");
+    ensure!(metadata.has_video(), "file ini tidak punya trek video");
     if let Some(warning) = dropped_tracks(&metadata) {
         eprintln!("! {warning}");
     }
@@ -102,10 +102,10 @@ fn is_image(file: &Path) -> bool {
 
 /// Only the first audio track is kept, and subtitles aren't supported yet.
 fn dropped_tracks(metadata: &Metadata) -> Option<String> {
-    let audio = metadata.audio_tracks.saturating_sub(1);
+    let audio = metadata.audio_tracks().saturating_sub(1);
     let dropped: Vec<_> = [
         (audio, "trek audio"),
-        (metadata.subtitle_tracks, "subtitle"),
+        (metadata.subtitle_tracks(), "subtitle"),
     ]
     .iter()
     .filter(|(count, _)| *count > 0)
@@ -114,13 +114,16 @@ fn dropped_tracks(metadata: &Metadata) -> Option<String> {
     (!dropped.is_empty()).then(|| format!("Dibuang: {}", dropped.join(", ")))
 }
 
-/// Prints progress to stderr: one updating line on a terminal, or a line per
-/// 10% when redirected, so that logs stay short.
+/// Prints progress to stderr. A terminal gets one updating line. Logs get a line
+/// per 10%, or one every [`LOG_INTERVAL`] if the duration is unknown.
 struct Reporter {
     total: Option<Duration>,
     is_terminal: bool,
     next_step: u8,
+    last_logged: Option<Instant>,
 }
+
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 impl Reporter {
     fn new(total: Option<Duration>) -> Self {
@@ -128,6 +131,7 @@ impl Reporter {
             total,
             is_terminal: io::stderr().is_terminal(),
             next_step: 0,
+            last_logged: None,
         }
     }
 
@@ -138,13 +142,23 @@ impl Reporter {
             eprint!("\r\x1b[2K{line}");
             return;
         }
-        let Some(fraction) = self.total.and_then(|total| progress.fraction(total)) else {
+        if progress.out_time.is_none() {
             return;
+        }
+        let is_due = match self.total.and_then(|total| progress.fraction(total)) {
+            Some(fraction) => {
+                let step = (fraction * 10.0) as u8;
+                let is_due = step >= self.next_step;
+                self.next_step = self.next_step.max(step + 1);
+                is_due
+            }
+            None => self
+                .last_logged
+                .is_none_or(|logged| logged.elapsed() >= LOG_INTERVAL),
         };
-        let step = (fraction * 10.0) as u8;
-        if step >= self.next_step {
+        if is_due {
             eprintln!("{line}");
-            self.next_step = step + 1;
+            self.last_logged = Some(Instant::now());
         }
     }
 
@@ -161,6 +175,7 @@ fn progress_line(progress: &Progress, total: Option<Duration>) -> String {
         fields.push(format!("{:.0}%", (fraction * 100.0).floor()));
     } else if let Some(out_time) = progress.out_time {
         fields.push(format!("{} diproses", format::clock(out_time)));
+        fields.extend(progress.out_size.map(format::size));
     } else {
         return "menyiapkan".into();
     }
@@ -181,6 +196,7 @@ mod tests {
     fn progress_shows_percentage_speed_and_remaining_time() {
         let progress = Progress {
             out_time: Some(Duration::from_secs(52)),
+            out_size: Some(12_000_000),
             speed: Some(2.0),
         };
         assert_eq!(
@@ -190,12 +206,16 @@ mod tests {
     }
 
     #[test]
-    fn progress_without_a_duration_shows_the_processed_time() {
+    fn progress_without_a_duration_shows_the_processed_time_and_size() {
         let progress = Progress {
             out_time: Some(Duration::from_secs(52)),
+            out_size: Some(12_000_000),
             speed: Some(2.0),
         };
-        assert_eq!(progress_line(&progress, None), "00:52 diproses  2,0×");
+        assert_eq!(
+            progress_line(&progress, None),
+            "00:52 diproses  12 MB  2,0×"
+        );
         assert_eq!(progress_line(&Progress::default(), None), "menyiapkan");
     }
 }
