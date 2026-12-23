@@ -1,0 +1,11 @@
+[package]
+name = "medtui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "TUI untuk mengompres video dan mengonversi gambar secara lokal"
+repository = "https://github.com/Febrian1202/medtui"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
