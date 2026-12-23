@@ -4,17 +4,24 @@
 
 **Menunggu:** Tidak ada (bisa langsung dimulai)
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 **Acuan PRD:** 2.1, 3.1–3.3, 4.1, 4.2
 
 ## Acceptance criteria
 
-- [ ] `medtui` membuka tiga panel di terminal 80x24 sesuai wireframe layar 1.
-- [ ] `Tab` dan `Shift+Tab` memindahkan fokus; panel aktif memakai border tebal dan baris tombol ikut berubah.
-- [ ] `q` dan `Ctrl+C` menutup aplikasi dan memulihkan terminal.
-- [ ] Panic yang disengaja dalam tes memulihkan raw mode, layar alternatif, dan kursor.
-- [ ] Di bawah 80x24 muncul pesan seperti wireframe layar 9, `q` tetap berfungsi, dan tampilan kembali setelah jendela diperbesar.
+- [x] `medtui` membuka tiga panel di terminal 80x24 sesuai wireframe layar 1.
+- [x] `Tab` dan `Shift+Tab` memindahkan fokus; panel aktif memakai border tebal dan baris tombol ikut berubah.
+- [x] `q` dan `Ctrl+C` menutup aplikasi dan memulihkan terminal.
+- [x] Panic yang disengaja dalam tes memulihkan raw mode, layar alternatif, dan kursor.
+- [x] Di bawah 80x24 muncul pesan seperti wireframe layar 9, `q` tetap berfungsi, dan tampilan kembali setelah jendela diperbesar.
 - [ ] Satu tekanan tombol di Windows hanya diproses sekali.
-- [ ] UI loop dan worker berkomunikasi lewat channel; tidak ada I/O berat di thread UI.
+- [x] UI loop dan worker berkomunikasi lewat channel; tidak ada I/O berat di thread UI.
 - [ ] CI menjalankan build, tes, format, dan lint di Windows, macOS, dan Linux.
+
+## Belum terbukti
+
+- **Satu tekanan tombol di Windows:** event rilis tombol sudah diabaikan dan diuji dengan event tiruan, tetapi belum dicoba di Windows.
+- **CI:** `.github/workflows/ci.yml` sudah ada dan semua langkahnya lolos di Linux secara lokal, tetapi belum pernah berjalan di GitHub Actions.
+
+Kriteria lain dibuktikan di Linux. Tes pemulihan terminal memakai PTY dan hanya berjalan di Linux dan macOS.

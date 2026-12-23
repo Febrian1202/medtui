@@ -5,9 +5,10 @@ use clap::Parser;
 #[command(version)]
 struct Cli {}
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     Cli::parse();
-    eprintln!("medtui masih dalam pengembangan. Antarmukanya belum tersedia.");
+    color_eyre::install().expect("no other error hook is installed");
+    medtui::run()
 }
 
 #[cfg(test)]
