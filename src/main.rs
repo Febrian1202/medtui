@@ -1,4 +1,8 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use clap::{
     Parser, ValueEnum,
@@ -45,9 +49,10 @@ fn main() -> ExitCode {
         _ => medtui::run(),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
-            eprintln!("Gagal: {error:#}");
+            // Unlike `eprintln!`, this doesn't panic if the terminal is gone.
+            let _ = writeln!(io::stderr(), "Gagal: {error:#}");
             ExitCode::FAILURE
         }
     }

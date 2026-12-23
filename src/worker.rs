@@ -39,7 +39,11 @@ impl Worker {
         let runtime = runtime::Builder::new_current_thread().build()?;
         let thread = thread::Builder::new()
             .name("medtui-worker".into())
-            .spawn(move || runtime.block_on(serve(command_rx, event_tx)))?;
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                crate::process::kill_orphans();
+                runtime.block_on(serve(command_rx, event_tx));
+            })?;
         Ok(Self {
             commands,
             events,

@@ -1,12 +1,19 @@
 //! Reads video metadata with `ffprobe`, or from FFmpeg's log without it.
 
-use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tokio::process::Command;
 
 use super::{args::file_url, log::parse_log, printable, tools::Tools};
+use crate::process::tied_to_app;
 
 /// What the app knows about a source before encoding it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -74,13 +81,12 @@ pub(crate) async fn probe(tools: &Tools, source: &Path) -> anyhow::Result<Metada
 }
 
 async fn probe_with_ffprobe(ffprobe: &Path, source: &Path) -> anyhow::Result<Metadata> {
-    let output = Command::new(ffprobe)
+    let mut command = Command::new(ffprobe);
+    command
         .args(["-v", "error", "-print_format", "json"])
         .args(["-show_format", "-show_streams"])
-        .arg(file_url(source))
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
+        .arg(file_url(source));
+    let output = output(command)
         .await
         .context("ffprobe tidak bisa dijalankan")?;
     if !output.status.success() {
@@ -90,19 +96,27 @@ async fn probe_with_ffprobe(ffprobe: &Path, source: &Path) -> anyhow::Result<Met
 }
 
 async fn probe_with_ffmpeg(ffmpeg: &Path, source: &Path) -> anyhow::Result<Metadata> {
-    let output = Command::new(ffmpeg)
+    let mut command = Command::new(ffmpeg);
+    command
         .args(["-nostdin", "-hide_banner", "-i"])
         .arg(file_url(source))
         // The parser can't read a log with colors.
-        .env("AV_LOG_FORCE_NOCOLOR", "1")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
+        .env("AV_LOG_FORCE_NOCOLOR", "1");
+    let output = output(command)
         .await
         .context("FFmpeg tidak bisa dijalankan")?;
     // The exit code says nothing: without an output file it is always 1.
     parse_log(&String::from_utf8_lossy(&output.stderr))
         .with_context(|| format!("video tidak bisa dibaca: {}", last_line(&output.stderr)))
+}
+
+/// Runs `command` to its end and collects what it prints.
+async fn output(mut command: Command) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Box::into_pin(tied_to_app(command).spawn()?.wait_with_output()).await
 }
 
 fn last_line(log: &[u8]) -> String {

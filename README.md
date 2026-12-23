@@ -49,6 +49,7 @@ Preset `fast-1080p` menghasilkan MP4 dengan video H.264 dan audio AAC. Sisi pend
 
 - Hasil disimpan di folder file asal. Untuk folder lain, tambahkan `--output-dir <folder>`.
 - File asal tidak pernah diubah, dan file yang sudah ada tidak ditimpa. Kalau namanya sudah dipakai, hasilnya diberi nomor.
+- `Ctrl+C` menghentikan proses tanpa meninggalkan file setengah jadi. Kalau medtui dimatikan paksa, sisa file `.part` dihapus saat medtui dipakai lagi untuk folder itu.
 - Untuk nama file yang diawali `-`, tulis `--` sebelum nama itu.
 
 ### Dalam skrip
@@ -60,12 +61,14 @@ Preset `fast-1080p` menghasilkan MP4 dengan video H.264 dan audio AAC. Sisi pend
 | 0 | Berhasil |
 | 1 | File bermasalah, FFmpeg gagal, atau FFmpeg tidak ditemukan |
 | 2 | Opsi salah |
+| 129 | Terminal ditutup |
+| 130 | Dihentikan dengan `Ctrl+C` |
+| 143 | Dihentikan oleh sistem atau program lain |
 
 ### Batasan saat ini
 
 - Hanya satu video per perintah.
 - Hanya trek audio pertama yang dibawa, dan subtitle dibuang. medtui memberi peringatan jika ada yang dibuang.
-- Menghentikan proses dengan `Ctrl+C` bisa meninggalkan file berakhiran `.part`. File itu aman dihapus.
 
 ## Privasi
 
@@ -78,6 +81,7 @@ Tes menjalankan FFmpeg asli, jadi `ffmpeg` dan `ffprobe` harus ada di `PATH`.
 ```sh
 cargo run
 cargo test
+cargo test --test stopping -- --ignored # encoding 65 detik
 cargo clippy --all-targets
 cargo fmt --check
 ```

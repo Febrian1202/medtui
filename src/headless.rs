@@ -1,11 +1,14 @@
 //! Compresses a video without opening the TUI.
 //!
-//! Only the path of the result goes to stdout. Everything else goes to stderr.
+//! Only the path of the result goes to stdout. Everything else goes to stderr,
+//! with errors ignored: `eprintln!` would panic once the terminal is closed.
 
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
+    ops::ControlFlow,
     path::{Path, PathBuf},
+    process::ExitCode,
     time::{Duration, Instant},
 };
 
@@ -14,10 +17,11 @@ use tokio::runtime;
 
 use crate::{
     format,
+    stop::{StopReason, StopRequests},
     video::{
         self,
         encode::encode,
-        output::PartFile,
+        output::{PartFile, remove_stale_parts},
         probe::{Metadata, probe},
         progress::Progress,
         tools::Tools,
@@ -32,27 +36,46 @@ const IMAGE_EXTENSIONS: &[&str] = &[
 ///
 /// The result is saved next to the source, or in `output_dir` if given.
 ///
+/// Returns the exit code for the process, which isn't zero if a signal stopped
+/// the job. Must be called from the main thread, because FFmpeg is killed when
+/// the calling thread ends.
+///
 /// # Errors
 ///
 /// Fails if `file` isn't a readable video, if FFmpeg is missing or fails, or if
 /// the result can't be saved. No partial output is left behind.
-pub fn compress(file: &Path, output_dir: Option<&Path>) -> anyhow::Result<()> {
-    let result = runtime::Builder::new_current_thread()
+pub fn compress(file: &Path, output_dir: Option<&Path>) -> anyhow::Result<ExitCode> {
+    #[cfg(target_os = "macos")]
+    crate::process::kill_orphans();
+
+    let outcome = runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("runtime tidak bisa dimulai")?
         .block_on(convert(file, output_dir))
         .with_context(|| file.display().to_string())?;
+    let result = match outcome {
+        ControlFlow::Continue(result) => result,
+        ControlFlow::Break(reason) => {
+            let _ = writeln!(io::stderr(), "Dihentikan: {}", file.display());
+            return Ok(reason.exit_code());
+        }
+    };
 
     // Written as raw bytes: the path may not be valid Unicode.
     let mut stdout = io::stdout().lock();
     stdout.write_all(result.as_os_str().as_encoded_bytes())?;
     stdout.write_all(b"\n")?;
     stdout.flush()?;
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-async fn convert(file: &Path, output_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+/// Returns the path of the result, or why the job was stopped.
+async fn convert(
+    file: &Path,
+    output_dir: Option<&Path>,
+) -> anyhow::Result<ControlFlow<StopReason, PathBuf>> {
+    let mut stop = StopRequests::listen().context("sinyal tidak bisa dipantau")?;
     ensure!(
         !is_image(file),
         "ini file gambar, sedangkan --preset hanya untuk video"
@@ -61,33 +84,46 @@ async fn convert(file: &Path, output_dir: Option<&Path>) -> anyhow::Result<PathB
     ensure!(source.is_file(), "ini bukan file");
 
     let tools = Tools::find(&env::var_os("PATH").unwrap_or_default())?;
-    let metadata = probe(&tools, file).await?;
+    let metadata = tokio::select! {
+        biased;
+        reason = stop.recv() => return Ok(ControlFlow::Break(reason)),
+        metadata = probe(&tools, file) => metadata?,
+    };
     ensure!(metadata.has_video(), "file ini tidak punya trek video");
     if let Some(warning) = dropped_tracks(&metadata) {
-        eprintln!("! {warning}");
+        let _ = writeln!(io::stderr(), "! {warning}");
     }
 
     let folder = output_dir.or(file.parent()).unwrap_or(Path::new(""));
+    remove_stale_parts(folder);
     let part = PartFile::new(file, folder, video::EXTENSION);
     let mut reporter = Reporter::new(metadata.duration);
-    let encoded = encode(&tools, file, part.path(), &video::FAST_1080P, |progress| {
-        reporter.show(&progress);
-    })
+    let encoded = encode(
+        &tools,
+        file,
+        part.path(),
+        &video::FAST_1080P,
+        |progress| reporter.show(&progress),
+        stop.recv(),
+    )
     .await;
     reporter.finish();
-    encoded?;
+    if let ControlFlow::Break(reason) = encoded? {
+        return Ok(ControlFlow::Break(reason));
+    }
 
     let size = fs::metadata(part.path())
         .context("FFmpeg tidak menghasilkan file")?
         .len();
     let output = part.commit().context("hasil tidak bisa disimpan")?;
-    eprintln!(
+    let _ = writeln!(
+        io::stderr(),
         "Selesai: {} → {} ({})",
         format::size(source.len()),
         format::size(size),
         format::change(source.len(), size)
     );
-    Ok(output)
+    Ok(ControlFlow::Continue(output))
 }
 
 fn is_image(file: &Path) -> bool {
@@ -139,7 +175,7 @@ impl Reporter {
         let line = progress_line(progress, self.total);
         if self.is_terminal {
             // Return to the start of the line and erase it.
-            eprint!("\r\x1b[2K{line}");
+            let _ = write!(io::stderr(), "\r\x1b[2K{line}");
             return;
         }
         if progress.out_time.is_none() {
@@ -157,14 +193,14 @@ impl Reporter {
                 .is_none_or(|logged| logged.elapsed() >= LOG_INTERVAL),
         };
         if is_due {
-            eprintln!("{line}");
+            let _ = writeln!(io::stderr(), "{line}");
             self.last_logged = Some(Instant::now());
         }
     }
 
     fn finish(&self) {
         if self.is_terminal {
-            eprint!("\r\x1b[2K");
+            let _ = write!(io::stderr(), "\r\x1b[2K");
         }
     }
 }

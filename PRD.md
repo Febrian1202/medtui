@@ -5,13 +5,13 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.7 |
+| **Versi Dokumen** | 1.8 |
 | **Tanggal** | 23 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
 | **Status** | Draft / Blueprint Pengembangan |
 
-Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dan dari versi 1.6 di Lampiran F. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
+Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dan dari versi 1.7 di Lampiran G. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
 
 ## 1. Ringkasan Eksekutif & Tujuan Produk
 
@@ -88,7 +88,9 @@ medtui --preset <nama> [--output-dir <folder>] <file1> [file2...]
 | 0 | Semua job selesai, termasuk yang selesai dengan peringatan |
 | 1 | Ada job yang gagal, termasuk file yang tidak ada, rusak, atau bukan video, atau FFmpeg tidak ditemukan |
 | 2 | Opsi salah, misalnya nama preset tidak dikenal atau folder `--output-dir` tidak ada |
+| 129 | Dihentikan karena terminal ditutup (`SIGHUP`) |
 | 130 | Dihentikan dengan `Ctrl+C` |
+| 143 | Dihentikan oleh sistem atau program lain (`SIGTERM`) |
 
 **Acceptance criteria**
 
@@ -325,8 +327,8 @@ UI menampilkan persentase, kecepatan (misalnya `2.4x`), ETA, dan ringkasan ukura
 | Pengguna menekan `c` atau `q` | *Kill* proses FFmpeg, tunggu sampai benar-benar berhenti, hapus `.part` |
 | `Ctrl+C` di raw mode | Diterima sebagai *key event*, diperlakukan sama dengan `q` |
 | `Ctrl+C` di mode headless | Diterima sebagai `SIGINT` (Unix) atau *console event* (Windows). Hentikan FFmpeg, hapus `.part`, lalu keluar dengan kode 130. |
-| Terminal ditutup | Tangani `SIGHUP` dan `SIGTERM` di Unix, serta *console close event* di Windows |
-| Aplikasi mati paksa | Job Object di Windows dan `PR_SET_PDEATHSIG` di Linux. macOS tidak punya padanannya, jadi PID dicatat dan sisa proses dibersihkan saat aplikasi dibuka lagi. |
+| Terminal ditutup | Tangani `SIGHUP` dan `SIGTERM` di Unix, serta *console close event* di Windows. Sinyal yang sejak awal diabaikan, misalnya oleh `nohup`, tetap diabaikan. |
+| Aplikasi mati paksa | Job Object di Windows dan `PR_SET_PDEATHSIG` di Linux. macOS tidak punya padanannya, jadi sisa proses dicari di daftar proses dan dibersihkan saat aplikasi dibuka lagi. |
 | FFmpeg menulis error fatal tetapi tidak keluar | *Kill* setelah 10 detik, tandai Gagal |
 | `out_time_us` tidak bertambah **dan** file `.part` tidak berubah | *Kill* setelah 120 detik, tandai Gagal |
 
@@ -334,7 +336,9 @@ UI menampilkan persentase, kecepatan (misalnya `2.4x`), ETA, dan ringkasan ukura
 
 **Deteksi macet memakai dua sinyal.** Baris progress saja tidak cukup: FFmpeg tetap mengirimnya saat input macet, dan berhenti mengirimnya saat `+faststart` menulis ulang file di akhir. Selama tahap akhir itu, UI menampilkan status "Menyelesaikan file". Perubahan `.part` dilihat dari ukuran dan waktu modifikasinya. Di Windows, keduanya mungkin terlambat diperbarui selama file masih terbuka, jadi perlu diuji di Fase 1.
 
-Sebelum membersihkan PID lama, aplikasi memastikan proses itu memang FFmpeg yang dijalankannya, karena PID bisa dipakai ulang oleh sistem. Kedua batas waktu adalah nilai awal dan bisa diubah di konfigurasi.
+PID FFmpeg tidak dicatat, karena bisa dipakai ulang oleh sistem. Sisa proses dikenali dari argumennya: argumen yang selalu dipakai medtui, diakhiri file `.part` (2.5.3) yang PID pemiliknya sudah tidak berjalan.
+
+Kedua batas waktu adalah nilai awal dan bisa diubah di konfigurasi.
 
 **Acceptance criteria**
 
@@ -663,3 +667,10 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | Bagian | Perubahan |
 | --- | --- |
 | 2.1.1 | Exit code untuk file bermasalah (1) dan opsi yang salah (2) diperjelas |
+
+## Lampiran G. Perubahan dari Versi 1.7
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.1.1 | Menambah exit code 129 dan 143 |
+| 2.5.4 | Sisa FFmpeg di macOS dicari di daftar proses, bukan dari PID yang dicatat; sinyal yang diabaikan `nohup` tetap diabaikan |

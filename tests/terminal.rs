@@ -172,6 +172,17 @@ fn ctrl_c_quits_and_restores_the_terminal() {
 }
 
 #[test]
+fn termination_request_restores_the_terminal() {
+    let mut session = Session::medtui();
+    session.assert_full_screen();
+    let pid = session.child.process_id().expect("has a PID").to_string();
+    let kill = std::process::Command::new("kill").arg(pid).status();
+    assert!(kill.expect("kill starts").success());
+    assert_eq!(session.wait_for_exit().exit_code(), 143);
+    session.assert_restored();
+}
+
+#[test]
 fn tab_and_shift_tab_move_the_focus() {
     let mut session = Session::medtui();
     session.send("\t");

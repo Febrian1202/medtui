@@ -1,0 +1,331 @@
+//! Stops medtui in every way it can be stopped and checks that FFmpeg goes too.
+//!
+//! Needs `ffmpeg` and `ffprobe` on `PATH`, and `pgrep` on Unix.
+
+mod common;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use common::{FAST, clip, folder, medtui, names};
+
+/// FFmpeg has to be gone this soon after medtui was stopped.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+const START_LIMIT: Duration = Duration::from_secs(20);
+
+/// Creates a source that takes far longer to encode than any test runs. The
+/// picture doesn't move, which keeps an hour of video small.
+fn long_clip(folder: &Path, name: &str) {
+    let input = format!("-f lavfi -i smptebars=s=1920x1080:d=10 {FAST}");
+    clip(folder, "short.mp4", &input);
+    clip(folder, name, "-stream_loop 359 -i short.mp4 -c copy");
+    fs::remove_file(folder.join("short.mp4")).expect("removed");
+}
+
+fn wait_until(what: &str, limit: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The part file medtui with this PID writes for `a.*`.
+fn part_file(folder: &Path, pid: u32) -> PathBuf {
+    folder.join(format!("a_converted.mp4.medtui-{pid}.part"))
+}
+
+/// Whether any process still works on `part`. Its name is unique, because it
+/// contains medtui's PID.
+#[cfg(unix)]
+fn is_encoding(part: &Path) -> bool {
+    let output = Command::new("pgrep")
+        .arg("-f")
+        .arg(part.file_name().expect("has a name"))
+        .output()
+        .expect("these tests need pgrep");
+    output.status.success()
+}
+
+/// Whether any process still has `part` open.
+#[cfg(windows)]
+fn is_encoding(part: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let exclusive = fs::OpenOptions::new().write(true).share_mode(0).open(part);
+    exclusive.is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+}
+
+/// Kills whatever a failed test left behind.
+struct Encoding {
+    child: Child,
+    part: PathBuf,
+}
+
+impl Encoding {
+    /// Starts `command` and waits until its FFmpeg writes the part file.
+    fn start(mut command: Command, folder: &Path) -> Self {
+        let child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("medtui starts");
+        let part = part_file(folder, child.id());
+        let encoding = Self { child, part };
+        wait_until("FFmpeg to start", START_LIMIT, || {
+            encoding.part.exists() && is_encoding(&encoding.part)
+        });
+        encoding
+    }
+
+    fn assert_ffmpeg_stops(&self) {
+        wait_until("FFmpeg to stop", STOP_LIMIT, || !is_encoding(&self.part));
+    }
+}
+
+impl Drop for Encoding {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        #[cfg(unix)]
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-f"])
+            .arg(self.part.file_name().expect("has a name"))
+            .status();
+    }
+}
+
+fn compress_a(folder: &Path) -> Command {
+    medtui(folder, &["--preset", "fast-1080p", "a.mp4"])
+}
+
+/// Killed processes can't clean up, so this is up to the operating system.
+/// macOS offers nothing like it.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn killing_medtui_stops_ffmpeg() {
+    let dir = folder();
+    long_clip(dir.path(), "a.mp4");
+    let mut encoding = Encoding::start(compress_a(dir.path()), dir.path());
+
+    encoding.child.kill().expect("killed");
+    encoding.child.wait().expect("exits");
+
+    encoding.assert_ffmpeg_stops();
+}
+
+#[test]
+fn next_job_removes_what_a_killed_instance_left_behind() {
+    let dir = folder();
+    long_clip(dir.path(), "a.mp4");
+    let mut encoding = Encoding::start(compress_a(dir.path()), dir.path());
+    encoding.child.kill().expect("killed");
+    encoding.child.wait().expect("exits");
+    // On macOS, starting medtui again is what stops the old FFmpeg.
+    if !cfg!(target_os = "macos") {
+        encoding.assert_ffmpeg_stops();
+    }
+    assert!(encoding.part.exists(), "nothing to clean up");
+    let input = format!("-f lavfi -i testsrc2=s=320x180:d=0.2 {FAST}");
+    clip(dir.path(), "b.mp4", &input);
+
+    let output = medtui(dir.path(), &["--preset", "fast-1080p", "b.mp4"])
+        .output()
+        .expect("medtui starts");
+
+    assert!(output.status.success());
+    encoding.assert_ffmpeg_stops();
+    assert_eq!(names(dir.path()), ["a.mp4", "b.mp4", "b_converted.mp4"]);
+}
+
+#[test]
+fn running_instances_keep_their_part_file() {
+    let dir = folder();
+    long_clip(dir.path(), "a.mp4");
+    let input = format!("-f lavfi -i testsrc2=s=320x180:d=0.2 {FAST}");
+    clip(dir.path(), "b.mp4", &input);
+    let encoding = Encoding::start(compress_a(dir.path()), dir.path());
+
+    let output = medtui(dir.path(), &["--preset", "fast-1080p", "b.mp4"])
+        .output()
+        .expect("medtui starts");
+
+    assert!(output.status.success());
+    assert!(encoding.part.exists(), "part file of a running job is gone");
+    assert!(is_encoding(&encoding.part), "FFmpeg of a running job died");
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    use super::*;
+
+    fn send(signal: &str, pid: u32) {
+        let status = Command::new("kill")
+            .args(["-s", signal, &pid.to_string()])
+            .status()
+            .expect("kill starts");
+        assert!(status.success());
+    }
+
+    /// Creates a folder with a script named `ffmpeg`, for use as `PATH`. The
+    /// script can run the real one as `$FFMPEG`.
+    fn path_with_ffmpeg_script(script: &str) -> tempfile::TempDir {
+        let path = std::env::var_os("PATH").expect("PATH is set");
+        let real = std::env::split_paths(&path)
+            .map(|folder| folder.join("ffmpeg"))
+            .find(|file| file.is_file())
+            .expect("ffmpeg is on PATH");
+        let dir = folder();
+        let file = dir.path().join("ffmpeg");
+        let script = format!("#!/bin/sh\nFFMPEG='{}'\n{script}\n", real.display());
+        fs::write(&file, script).expect("written");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("executable");
+        dir
+    }
+
+    #[test]
+    fn signals_stop_ffmpeg_and_remove_the_part_file() {
+        let dir = folder();
+        long_clip(dir.path(), "a.mp4");
+        for (signal, code) in [("INT", 130), ("HUP", 129), ("TERM", 143)] {
+            let mut encoding = Encoding::start(compress_a(dir.path()), dir.path());
+
+            send(signal, encoding.child.id());
+
+            let status = encoding.child.wait().expect("exits");
+            assert_eq!(status.code(), Some(code), "{signal}: {status}");
+            // Nothing may be left the moment medtui is gone.
+            assert!(!is_encoding(&encoding.part), "{signal}: FFmpeg still runs");
+            assert_eq!(names(dir.path()), ["a.mp4"], "{signal}");
+        }
+    }
+
+    #[test]
+    fn stopping_also_stops_an_ffmpeg_behind_a_launcher() {
+        let dir = folder();
+        long_clip(dir.path(), "a.mp4");
+        // Not `exec`: the real FFmpeg becomes a grandchild of medtui.
+        let path = path_with_ffmpeg_script("\"$FFMPEG\" \"$@\"\nexit $?");
+        let mut command = compress_a(dir.path());
+        command.env("PATH", path.path());
+        let mut encoding = Encoding::start(command, dir.path());
+
+        send("INT", encoding.child.id());
+
+        assert_eq!(encoding.child.wait().expect("exits").code(), Some(130));
+        assert!(!is_encoding(&encoding.part), "FFmpeg still runs");
+        assert_eq!(names(dir.path()), ["a.mp4"]);
+    }
+
+    #[test]
+    fn nohup_keeps_encoding_after_a_hangup() {
+        let dir = folder();
+        long_clip(dir.path(), "a.mp4");
+        let mut command = Command::new("nohup");
+        command
+            .current_dir(dir.path())
+            .arg(env!("CARGO_BIN_EXE_medtui"))
+            .args(["--preset", "fast-1080p", "a.mp4"])
+            .stdin(Stdio::null());
+        let mut encoding = Encoding::start(command, dir.path());
+
+        send("HUP", encoding.child.id());
+
+        thread::sleep(Duration::from_secs(1));
+        assert!(encoding.child.try_wait().expect("can be polled").is_none());
+        assert!(is_encoding(&encoding.part));
+        encoding.child.kill().expect("killed");
+        let status = encoding.child.wait().expect("exits");
+        assert_eq!(status.signal(), Some(9));
+    }
+
+    /// Runs medtui in a terminal, as a user would.
+    struct Terminal {
+        pty: portable_pty::PtyPair,
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        part: PathBuf,
+    }
+
+    impl Terminal {
+        fn start(folder: &Path) -> Self {
+            let pty = native_pty_system()
+                .openpty(PtySize::default())
+                .expect("pty opens");
+            let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_medtui"));
+            command.args(["--preset", "fast-1080p", "a.mp4"]);
+            command.cwd(folder);
+            let child = pty.slave.spawn_command(command).expect("medtui starts");
+            let part = part_file(folder, child.process_id().expect("has a PID"));
+            wait_until("FFmpeg to start", START_LIMIT, || {
+                part.exists() && is_encoding(&part)
+            });
+            Self { pty, child, part }
+        }
+    }
+
+    #[test]
+    fn ctrl_c_in_a_terminal_exits_with_130() {
+        let dir = folder();
+        long_clip(dir.path(), "a.mp4");
+        let mut terminal = Terminal::start(dir.path());
+
+        let mut keyboard = terminal.pty.master.take_writer().expect("pty is writable");
+        std::io::Write::write_all(&mut keyboard, b"\x03").expect("pty accepts");
+
+        let status = terminal.child.wait().expect("exits");
+        assert_eq!(status.exit_code(), 130, "{status}");
+        assert!(!is_encoding(&terminal.part), "FFmpeg still runs");
+        assert_eq!(names(dir.path()), ["a.mp4"]);
+    }
+
+    #[test]
+    fn closing_the_terminal_stops_ffmpeg_and_removes_the_part_file() {
+        let dir = folder();
+        long_clip(dir.path(), "a.mp4");
+        let Terminal {
+            pty,
+            mut child,
+            part,
+        } = Terminal::start(dir.path());
+
+        drop(pty);
+
+        wait_until("FFmpeg to stop", STOP_LIMIT, || !is_encoding(&part));
+        let status = child.wait().expect("exits");
+        assert_eq!(status.exit_code(), 129, "{status}");
+        assert_eq!(names(dir.path()), ["a.mp4"]);
+    }
+
+    /// `PR_SET_PDEATHSIG` fires when the spawning thread ends, and Tokio retires
+    /// idle threads. Reading at playback speed makes the encode take 65 seconds.
+    #[test]
+    #[ignore = "takes 65 seconds"]
+    fn encoding_for_more_than_a_minute_is_not_interrupted() {
+        let dir = folder();
+        clip(
+            dir.path(),
+            "a.mp4",
+            &format!("-f lavfi -i testsrc2=s=320x180:d=65 {FAST}"),
+        );
+        let path = path_with_ffmpeg_script("exec \"$FFMPEG\" -re \"$@\"");
+        let started = Instant::now();
+
+        let output = compress_a(dir.path())
+            .env("PATH", path.path())
+            .output()
+            .expect("medtui starts");
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(started.elapsed() > Duration::from_secs(60), "too fast");
+        assert_eq!(names(dir.path()), ["a.mp4", "a_converted.mp4"]);
+    }
+}

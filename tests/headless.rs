@@ -2,6 +2,8 @@
 //!
 //! Needs `ffmpeg` and `ffprobe` on `PATH`. Clips are generated with `lavfi`.
 
+mod common;
+
 use std::{
     fs,
     path::Path,
@@ -10,33 +12,8 @@ use std::{
 };
 
 use serde_json::Value;
-use tempfile::TempDir;
 
-fn folder() -> TempDir {
-    tempfile::tempdir().expect("temp dir")
-}
-
-/// Generates a clip in `folder`. `args` are FFmpeg's inputs and options.
-fn clip(folder: &Path, name: &str, args: &str) {
-    let output = Command::new("ffmpeg")
-        .current_dir(folder)
-        .args(["-nostdin", "-v", "error"])
-        .args(args.split_whitespace())
-        .arg(format!("file:{name}"))
-        .output()
-        .expect("these tests need ffmpeg on PATH");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn medtui(folder: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_medtui"));
-    command.current_dir(folder).args(args).stdin(Stdio::null());
-    command
-}
+use common::{FAST, clip, folder, medtui, names};
 
 fn compress(folder: &Path, args: &[&str]) -> Output {
     medtui(folder, &["--preset", "fast-1080p"])
@@ -91,20 +68,6 @@ fn assert_decodes(file: &Path) {
     assert!(output.status.success());
     assert_eq!(stderr(&output), "");
 }
-
-fn names(folder: &Path) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(folder)
-        .expect("folder is readable")
-        .map(|entry| {
-            let entry = entry.expect("entry is readable");
-            entry.file_name().to_string_lossy().into_owned()
-        })
-        .collect();
-    names.sort();
-    names
-}
-
-const FAST: &str = "-c:v libx264 -preset ultrafast";
 
 #[test]
 fn result_is_a_streamable_h264_and_aac_mp4_and_the_source_is_untouched() {
@@ -416,7 +379,7 @@ fn cover_art_is_neither_encoded_nor_mistaken_for_the_video() {
 ///
 /// Unix only: Windows packages may install launchers that can't be moved.
 #[cfg(unix)]
-fn path_with_only_ffmpeg() -> TempDir {
+fn path_with_only_ffmpeg() -> tempfile::TempDir {
     let path = std::env::var_os("PATH").expect("PATH is set");
     let ffmpeg = std::env::split_paths(&path)
         .map(|folder| folder.join("ffmpeg"))

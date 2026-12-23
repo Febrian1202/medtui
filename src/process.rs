@@ -1,0 +1,196 @@
+//! Child processes that never outlive medtui.
+
+use process_wrap::tokio::{CommandWrap, KillOnDrop};
+use tokio::process::Command;
+
+/// Ties `command` to medtui: however medtui ends, the system stops the child.
+///
+/// On Linux, the child is tied to the *thread* that spawns it, so spawn it from
+/// one that lives as long as the app and never from `spawn_blocking`. macOS has
+/// no such mechanism, which is what `kill_orphans` is for.
+///
+/// Killing the child also kills everything it started. Package managers may
+/// install `ffmpeg` as a launcher that runs the real one.
+pub(crate) fn tied_to_app(command: Command) -> CommandWrap {
+    let mut command = CommandWrap::from(command);
+    command.wrap(KillOnDrop);
+    #[cfg(unix)]
+    {
+        // Its own group also keeps Ctrl+C in the terminal from reaching FFmpeg,
+        // which would then try to finish the file.
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let death_signal = nix::sys::signal::Signal::SIGKILL as i32;
+        command.wrap(
+            process_wrap::tokio::PropagateThreadDeath::new(death_signal)
+                .expect("SIGKILL is a signal"),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        // A console of its own keeps Ctrl+C from reaching FFmpeg.
+        command.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW.0));
+        // Closed by the system when medtui ends, which kills the job.
+        command.wrap(process_wrap::tokio::JobObject);
+    }
+    command
+}
+
+/// Whether a process with this ID exists. When in doubt, it does.
+#[cfg(unix)]
+pub(crate) fn is_running(pid: u32) -> bool {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+    // Zero and negative numbers address groups of processes.
+    match i32::try_from(pid) {
+        Ok(pid @ 1..) => kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH),
+        _ => false,
+    }
+}
+
+/// Whether a process with this ID exists. When in doubt, it does.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "std can't look up other processes")]
+pub(crate) fn is_running(pid: u32) -> bool {
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        },
+        core::Owned,
+    };
+
+    // SAFETY: takes no pointers.
+    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(process) => {
+            // SAFETY: the handle was just opened and nobody else closes it.
+            let process = unsafe { Owned::new(process) };
+            // An ended process exists for as long as someone has a handle to it.
+            // SAFETY: the handle is still open.
+            unsafe { WaitForSingleObject(*process, 0) != WAIT_OBJECT_0 }
+        }
+        // Any other error, such as missing rights, means that it exists.
+        Err(error) => error.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+    }
+}
+
+/// Kills FFmpegs whose medtui was killed before it could stop them.
+///
+/// Process IDs are reused, so none are stored. An orphan is recognized by its
+/// arguments: those medtui uses, ending in a part file whose owner is gone.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn kill_orphans() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+
+    let processes = std::process::Command::new("ps")
+        .args(["-axww", "-o", "pid=", "-o", "command="])
+        .stdin(std::process::Stdio::null())
+        .output();
+    // This is only a cleanup: without `ps`, medtui works just as well.
+    let Ok(processes) = processes else { return };
+    for line in String::from_utf8_lossy(&processes.stdout).lines() {
+        if let Some(pid) = orphan(line) {
+            // Fails if it just ended, or if it belongs to another user.
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+    }
+}
+
+/// Returns the process ID in a line of `ps` if it is an orphaned FFmpeg.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn orphan(line: &str) -> Option<i32> {
+    use crate::video::output::part_owner;
+
+    let (pid, command) = line.trim_start().split_once(' ')?;
+    let owner = part_owner(command)?;
+    let is_orphan = command.contains(" -progress pipe:1 ") && !is_running(owner);
+    is_orphan.then(|| pid.parse().ok())?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process;
+
+    use super::*;
+
+    /// The ID of a process that has ended.
+    fn dead_pid() -> u32 {
+        let mut child = process::Command::new(std::env::current_exe().expect("has a path"))
+            .arg("--list")
+            .stdout(process::Stdio::null())
+            .spawn()
+            .expect("test binary starts");
+        child.wait().expect("exits");
+        child.id()
+    }
+
+    #[test]
+    fn running_and_ended_processes_are_told_apart() {
+        assert!(is_running(process::id()));
+        assert!(!is_running(dead_pid()));
+        assert!(!is_running(0) || cfg!(windows));
+        assert!(!is_running(u32::MAX));
+    }
+
+    /// Belongs to another user, so it can't be signalled or opened.
+    #[test]
+    fn processes_of_other_users_are_running() {
+        assert!(is_running(if cfg!(windows) { 4 } else { 1 }));
+    }
+
+    #[cfg(unix)]
+    mod orphans {
+        use std::{
+            os::unix::process::ExitStatusExt,
+            process::{Child, Command, Stdio},
+        };
+
+        use super::*;
+
+        /// Starts a process that looks like an FFmpeg started by medtui, except
+        /// for `arguments`.
+        fn impostor(arguments: &[&str]) -> Child {
+            Command::new("sh")
+                .args(["-c", "read line", "ffmpeg"])
+                .args(arguments)
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("sh starts")
+        }
+
+        fn part(owner: u32) -> String {
+            format!("file:Film saya/a_converted.mp4.medtui-{owner}.part")
+        }
+
+        #[test]
+        fn only_an_encoder_without_an_owner_is_killed() {
+            let dead = dead_pid();
+            let orphan = &part(dead);
+            let mut killed = impostor(&["-progress", "pipe:1", "-nostats", orphan]);
+            let mut spared = [
+                // Its medtui, this test, is still running.
+                impostor(&["-progress", "pipe:1", "-nostats", &part(process::id())]),
+                // A user looking at the leftovers with their own FFmpeg.
+                impostor(&["-i", orphan]),
+                impostor(&["-progress", "pipe:1", "-i", orphan, "out.mp4"]),
+            ];
+
+            kill_orphans();
+
+            let status = killed.wait().expect("exits");
+            assert_eq!(status.signal(), Some(9), "{status}");
+            for child in &mut spared {
+                assert!(child.try_wait().expect("can be polled").is_none());
+                child.kill().expect("killed");
+                child.wait().expect("exits");
+            }
+        }
+    }
+}

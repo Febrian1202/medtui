@@ -8,6 +8,37 @@ use std::{
     process,
 };
 
+use crate::process::is_running;
+
+/// Deletes part files in `folder` whose medtui is no longer running.
+///
+/// Failures are ignored: a leftover is a nuisance, not a reason to refuse a job.
+pub(crate) fn remove_stale_parts(folder: &Path) {
+    // An empty path means the working directory, but can't be listed.
+    let folder = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let owner = part_owner(&entry.file_name().to_string_lossy());
+        if owner.is_some_and(|owner| !is_running(owner)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The process ID of the medtui that writes the part file `name`, or `None` if
+/// this isn't the name of a part file.
+pub(crate) fn part_owner(name: &str) -> Option<u32> {
+    let (_, owner) = name.strip_suffix(".part")?.rsplit_once(".medtui-")?;
+    let is_number = owner.bytes().all(|byte| byte.is_ascii_digit());
+    is_number.then(|| owner.parse().ok())?
+}
+
 /// The temporary file of one job. Deleted when dropped, unless committed.
 #[derive(Debug)]
 pub(crate) struct PartFile {
@@ -111,6 +142,38 @@ mod tests {
             std::process::id()
         );
         assert_eq!(part.path(), folder.path().join(expected));
+    }
+
+    #[test]
+    fn only_part_files_without_a_running_owner_are_removed() {
+        let folder = tempfile::tempdir().expect("temp dir");
+        let running = process::id();
+        let kept = [
+            format!("a_converted.mp4.medtui-{running}.part"),
+            "a_converted.mp4".into(),
+            "b_converted.mp4.medtui-.part".into(),
+            "b_converted.mp4.medtui-+1.part".into(),
+            "b_converted.mp4.medtui-4294967295.part.mp4".into(),
+            "unduhan.zip.part".into(),
+        ];
+        // No system hands out the highest number.
+        let stale = "Ünï code_converted.mp4.medtui-4294967295.part";
+        for name in kept.iter().map(String::as_str).chain([stale]) {
+            fs::write(folder.path().join(name), "video").expect("written");
+        }
+
+        remove_stale_parts(folder.path());
+
+        let mut kept = kept.to_vec();
+        kept.sort();
+        assert_eq!(names(folder.path()), kept);
+    }
+
+    #[test]
+    fn our_own_part_file_names_us_as_the_owner() {
+        let part = PartFile::new(Path::new("a.medtui-1.part"), Path::new(""), "mp4");
+        let name = part.path().to_string_lossy();
+        assert_eq!(part_owner(&name), Some(process::id()));
     }
 
     #[test]
