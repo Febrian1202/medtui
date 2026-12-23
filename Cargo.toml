@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "TUI untuk mengompres video dan mengonversi gambar secara lokal"
 repository = "https://github.com/Febrian1202/medtui"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]

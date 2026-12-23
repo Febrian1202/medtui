@@ -380,7 +380,7 @@ Sebelum membersihkan PID lama, aplikasi memastikan proses itu memang FFmpeg yang
 * **Keamanan Terminal:** pasang *panic hook* (`std::panic::set_hook`) untuk memulihkan *raw mode* dan kursor saat crash.
 * **Input Windows:** proses hanya `KeyEventKind::Press`, karena `crossterm` di Windows juga mengirim event saat tombol dilepas.
 * **Ukuran terminal:** minimal 80x24. Di bawah itu, tampilkan pesan agar jendela diperbesar.
-* **Lisensi:** FFmpeg dijalankan sebagai proses terpisah dan tidak di-*link* ke aplikasi, sehingga kode aplikasi direncanakan berlisensi MIT / Apache-2.0. Modal unduhan menampilkan lisensi dan sumber FFmpeg. `libwebp` (BSD-3-Clause) di-*link* ke aplikasi, jadi teks lisensinya disertakan dalam rilis. Hal ini perlu dikonfirmasi ke ahli hukum sebelum rilis komersial.
+* **Lisensi:** FFmpeg dijalankan sebagai proses terpisah dan tidak di-*link* ke aplikasi, sehingga kode aplikasi berlisensi MIT atau Apache-2.0, sesuai pilihan pengguna. Modal unduhan menampilkan lisensi dan sumber FFmpeg. `libwebp` (BSD-3-Clause) di-*link* ke aplikasi, jadi teks lisensinya disertakan dalam rilis. Hal ini perlu dikonfirmasi ke ahli hukum sebelum rilis komersial.
 * **Antivirus:** jangan menanam binary FFmpeg ke executable dengan `include_bytes!`.
 * **Privasi:** tidak ada telemetri dan tidak ada koneksi jaringan selain unduhan FFmpeg.
 
