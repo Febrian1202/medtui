@@ -1,19 +1,13 @@
 //! Reads video metadata with `ffprobe`, or from FFmpeg's log without it.
 
-use std::{
-    collections::BTreeMap,
-    io,
-    path::Path,
-    process::{Output, Stdio},
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tokio::process::Command;
 
 use super::{args::file_url, log::parse_log, printable, tools::Tools};
-use crate::process::tied_to_app;
+use crate::process::output;
 
 /// What the app knows about a source before encoding it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -29,8 +23,11 @@ pub(crate) enum Stream {
     Video {
         codec: Option<String>,
         pixel_format: Option<String>,
-        /// Width and height as stored, before any rotation.
+        /// Width and height as shown, after any rotation.
         size: Option<(u32, u32)>,
+        /// Average frames per second, times 100. That is all FFmpeg's log tells.
+        centi_fps: Option<u32>,
+        is_hdr: bool,
     },
     /// A picture attached to the file. Not a video track.
     CoverArt,
@@ -43,6 +40,21 @@ pub(crate) enum Stream {
     },
     /// Data, attachments, and anything else that is never encoded.
     Other,
+}
+
+/// The transfer functions of HDR10 and HLG.
+pub(super) fn is_hdr_transfer(name: &str) -> bool {
+    matches!(name, "smpte2084" | "arib-std-b67")
+}
+
+/// Turns a stored size into the one players show.
+pub(super) fn rotated((width, height): (u32, u32), degrees: f64) -> (u32, u32) {
+    // Phones only store quarter turns, in either direction.
+    if (degrees.abs() % 180.0 - 90.0).abs() < 45.0 {
+        (height, width)
+    } else {
+        (width, height)
+    }
 }
 
 impl Metadata {
@@ -110,15 +122,6 @@ async fn probe_with_ffmpeg(ffmpeg: &Path, source: &Path) -> anyhow::Result<Metad
         .with_context(|| format!("video tidak bisa dibaca: {}", last_line(&output.stderr)))
 }
 
-/// Runs `command` to its end and collects what it prints.
-async fn output(mut command: Command) -> io::Result<Output> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    Box::into_pin(tied_to_app(command).spawn()?.wait_with_output()).await
-}
-
 fn last_line(log: &[u8]) -> String {
     let log = String::from_utf8_lossy(log);
     printable(log.trim_end().lines().last().unwrap_or("tidak ada pesan"))
@@ -141,8 +144,17 @@ struct ReportStream {
     width: Option<u32>,
     height: Option<u32>,
     channel_layout: Option<String>,
+    avg_frame_rate: Option<String>,
+    color_transfer: Option<String>,
+    #[serde(default)]
+    side_data_list: Vec<SideData>,
     #[serde(default)]
     disposition: Disposition,
+}
+
+#[derive(Deserialize)]
+struct SideData {
+    rotation: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -172,6 +184,15 @@ fn parse_json(json: &[u8]) -> serde_json::Result<Metadata> {
     })
 }
 
+/// Parses a fraction such as `30000/1001`. Returns `None` for `0/0`.
+fn parse_frame_rate(text: &str) -> Option<u32> {
+    let (frames, seconds) = text.split_once('/')?;
+    let rate = frames.parse::<f64>().ok()? / seconds.parse::<f64>().ok()?;
+    let hundredths = (rate * 100.0).round();
+    // The cast saturates, and nothing plays that fast anyway.
+    (hundredths >= 1.0 && hundredths.is_finite()).then_some(hundredths as u32)
+}
+
 impl From<ReportStream> for Stream {
     fn from(stream: ReportStream) -> Self {
         match stream.codec_type.as_deref() {
@@ -179,7 +200,15 @@ impl From<ReportStream> for Stream {
             Some("video") => Self::Video {
                 codec: stream.codec_name,
                 pixel_format: stream.pix_fmt,
-                size: stream.width.zip(stream.height),
+                size: stream.width.zip(stream.height).map(|size| {
+                    let rotation = stream.side_data_list.iter().find_map(|data| data.rotation);
+                    rotated(size, rotation.unwrap_or_default())
+                }),
+                centi_fps: stream.avg_frame_rate.as_deref().and_then(parse_frame_rate),
+                is_hdr: stream
+                    .color_transfer
+                    .as_deref()
+                    .is_some_and(is_hdr_transfer),
             },
             Some("audio") => Self::Audio {
                 codec: stream.codec_name,
@@ -204,7 +233,9 @@ mod tests {
         let json = br#"{
             "streams": [
                 {"index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p",
-                 "width": 640, "height": 360, "disposition": {"attached_pic": 0}},
+                 "width": 640, "height": 360, "disposition": {"attached_pic": 0},
+                 "avg_frame_rate": "30000/1001", "color_transfer": "smpte2084",
+                 "side_data_list": [{"side_data_type": "x"}, {"rotation": -90}]},
                 {"index": 1, "codec_type": "audio", "codec_name": "ac3", "channel_layout": "5.1(side)"},
                 {"index": 2, "codec_type": "audio", "codec_name": "pcm_s16le"},
                 {"index": 3, "codec_type": "subtitle", "codec_name": "subrip"},
@@ -222,7 +253,9 @@ mod tests {
                     Stream::Video {
                         codec: Some("h264".into()),
                         pixel_format: Some("yuv420p".into()),
-                        size: Some((640, 360)),
+                        size: Some((360, 640)),
+                        centi_fps: Some(2997),
+                        is_hdr: true,
                     },
                     Stream::Audio {
                         codec: Some("ac3".into()),
@@ -264,6 +297,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn frame_rates_are_rounded_to_hundredths() {
+        let cases = [
+            ("25/1", Some(2500)),
+            ("24000/1001", Some(2398)),
+            ("0/0", None),
+            ("0/1", None),
+            ("1/0", None),
+            ("N/A", None),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(parse_frame_rate(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_quarter_turns_swap_width_and_height() {
+        for degrees in [90.0, -90.0, 270.0, -270.0] {
+            assert_eq!(rotated((4, 3), degrees), (3, 4), "{degrees}");
+        }
+        for degrees in [0.0, 180.0, -180.0, 360.0, f64::NAN] {
+            assert_eq!(rotated((4, 3), degrees), (4, 3), "{degrees}");
+        }
+    }
+
     fn tools() -> Tools {
         Tools::find(&env::var_os("PATH").expect("PATH is set")).expect("ffmpeg is on PATH")
     }
@@ -280,6 +338,15 @@ mod tests {
     const AUDIO: &str = "-f lavfi -i sine=d=1";
     const X264: &str = "-c:v libx264 -preset ultrafast";
 
+    /// A filter that tags the frames. As output options, not all tags would make
+    /// it into the file.
+    fn bt2020(transfer: &str) -> String {
+        format!(
+            "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc={transfer}:\
+             colorspace=bt2020nc"
+        )
+    }
+
     // Both readers look at the same real files, so FFmpeg's log format is tested
     // on every version and OS that runs the tests.
     #[test]
@@ -295,10 +362,7 @@ mod tests {
             ),
             (
                 "hdr.mkv",
-                format!(
-                    "{VIDEO} -c:v ffv1 -pix_fmt yuv420p10le -color_primaries bt2020 \
-                     -color_trc smpte2084 -colorspace bt2020nc"
-                ),
+                format!("{VIDEO} -vf {} -c:v ffv1", bt2020("smpte2084")),
             ),
             (
                 "tracks.mkv",
@@ -333,6 +397,19 @@ mod tests {
                      -c:v:1 copy -disposition:v:1 attached_pic"
                 ),
             ),
+            (
+                "ntsc.mp4",
+                format!("-f lavfi -i testsrc2=s=320x180:d=1:r=30000/1001 {X264}"),
+            ),
+            // As phones store portrait video.
+            (
+                "rotated.mp4",
+                "-display_rotation 90 -i ntsc.mp4 -c copy".into(),
+            ),
+            (
+                "hlg.mkv",
+                format!("{VIDEO} -vf {} -c:v ffv1", bt2020("arib-std-b67")),
+            ),
             ("broadcast.ts", format!("{VIDEO} {AUDIO} {X264} -c:a mp2")),
             ("raw.avi", format!("{VIDEO} -c:v rawvideo -pix_fmt bgr24")),
         ];
@@ -360,6 +437,13 @@ mod tests {
 
             assert!(!json.streams.is_empty(), "{name}");
             assert_eq!(log.streams, json.streams, "{name}");
+            if let Some(Stream::Video { size, is_hdr, .. }) = json.streams.first() {
+                assert_eq!(
+                    *size == Some((180, 320)),
+                    ["portrait.mp4", "rotated.mp4"].contains(&name)
+                );
+                assert_eq!(*is_hdr, ["hdr.mkv", "hlg.mkv"].contains(&name), "{name}");
+            }
             // The log is only precise to a hundredth of a second.
             assert_eq!(log.duration.is_some(), name != "no_duration.mkv", "{name}");
             match (log.duration, json.duration) {

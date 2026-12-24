@@ -10,6 +10,7 @@ Aplikasi terminal untuk mengompres video dan mengonversi gambar di komputer send
 | --- | --- |
 | Kompres satu video dari baris perintah | Bisa dipakai |
 | Jelajahi dan tandai file di TUI | Bisa dipakai |
+| Lihat ukuran, durasi, resolusi, dan codec di TUI | Bisa dipakai |
 | Kompres satu video dari TUI | Bisa dipakai |
 | Antrean banyak video | Direncanakan |
 | Konversi gambar | Direncanakan |

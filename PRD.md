@@ -5,13 +5,13 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.11 |
-| **Tanggal** | 24 Desember 2026 |
+| **Versi Dokumen** | 1.12 |
+| **Tanggal** | 25 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
 | **Status** | Draft / Blueprint Pengembangan |
 
-Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dari versi 1.9 di Lampiran I, dan dari versi 1.10 di Lampiran J. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
+Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dari versi 1.9 di Lampiran I, dari versi 1.10 di Lampiran J, dan dari versi 1.11 di Lampiran K. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
 
 ## 1. Ringkasan Eksekutif & Tujuan Produk
 
@@ -72,7 +72,11 @@ Aplikasi tidak memakai telemetri, jadi semua metrik diukur lewat pengujian. Angk
   * Yang tampil hanya folder, gambar (2.2), dan video berekstensi `mp4`, `m4v`, `mkv`, `webm`, `mov`, `avi`, `3gp`, `ts`, `mts`, `m2ts`, `mpg`, `mpeg`, `wmv`, `flv`, `ogv`, atau `vob`. Nama yang diawali titik disembunyikan.
   * Seleksi banyak file untuk *batch processing*. File tetap tertandai saat pindah folder, dan jumlah di border menghitung semua file yang ditandai.
   * Metadata ringkas: ukuran, ekstensi, resolusi, dan durasi video.
-* **Pemuatan metadata:** resolusi dan durasi dibaca di latar belakang hanya untuk file yang terlihat, lalu di-cache. Jika FFmpeg belum tersedia, kolom metadata video menampilkan `-` tanpa memunculkan modal unduhan.
+* **Pemuatan metadata:** resolusi dan durasi dibaca di latar belakang hanya untuk file yang terlihat, lalu di-cache. Jika FFmpeg belum tersedia, kolom metadata video menampilkan `–` tanpa memunculkan modal unduhan.
+  * Ukuran file dibaca bersama isi folder, jadi langsung tampil.
+  * Paling banyak 4 file dibaca bersamaan, mulai dari yang disorot. File yang sudah tidak terlihat dan belum mulai dibaca dilewati.
+  * File yang tidak terbaca, atau belum selesai dibaca setelah 15 detik, menampilkan `–`, dan alasannya tampil di baris detail.
+  * Cache dikosongkan setiap kali folder dibuka, karena isi file bisa berubah.
 
 #### 2.1.1 Mode Headless Minimal
 
@@ -460,7 +464,8 @@ Rancangan lengkap ada di [`docs/wireframe.figcraft`](docs/wireframe.figcraft). F
 **Aturan tampilan**
 
 * **Fokus:** panel aktif memakai border tebal dan warna aksen, sehingga tetap terlihat tanpa warna. Judul panel tidak diberi nomor, karena angka dipakai untuk mengisi nilai.
-* **Panel File:** dua baris terbawah menampilkan detail file yang disorot. Filter gambar mengganti kolom durasi dengan dimensi.
+* **Panel File:** dua baris terbawah menampilkan detail file yang disorot. Baris ini disembunyikan saat panel mengecil. Filter gambar mengganti kolom durasi dengan dimensi.
+* **Detail file:** resolusi ditulis setelah rotasi video dan orientasi EXIF diterapkan. Format gambar ditentukan dari isinya, bukan ekstensinya. Gambar tanpa profil warna ditulis sRGB, dan "transparan" berarti gambar punya kanal alfa. Untuk GIF keterangan itu tidak ditampilkan, karena baru diketahui setelah gambar di-decode.
 * **Panel Pengaturan:** tanda `‹ ›` hanya muncul di opsi yang disorot. Nilai angka, seperti CRF dan lebar gambar, juga bisa diketik langsung. Peringatan tampil di atas baris "Mulai".
 * **Seleksi campuran:** jika video dan gambar ditandai bersamaan, baris "Atur" muncul paling atas untuk berpindah antara opsi Video dan Gambar dengan `←` / `→`. Tanda `!` di samping sebuah jenis berarti ada peringatan di sana. Satu `Enter` menjalankan semuanya.
 * **Tanda file:** hilang setelah file selesai diproses. File yang gagal atau dibatalkan tetap tertandai supaya bisa dicoba lagi.
@@ -700,3 +705,10 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | --- | --- |
 | 2.5.4 | Di TUI, permintaan berhenti diterima worker, dan UI yang tertahan tidak menahan proses keluar |
 | 4.1 | Menambah aturan tanda file setelah proses selesai dan tombol di dialog keluar |
+
+## Lampiran K. Perubahan dari Versi 1.11
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.1 | Menambah aturan pemuatan metadata: ukuran dibaca bersama isi folder, urutan dan jumlah file yang dibaca, batas waktu, dan kapan cache dikosongkan |
+| 4.1 | Menambah aturan isi baris detail file |

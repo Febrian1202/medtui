@@ -2,11 +2,15 @@
 //! Nothing here performs I/O.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
 use crate::{
+    details::Inspected,
+    inspector::Wanted,
     media::MediaKind,
     worker::{Entry, EntryKind, Listing},
 };
@@ -55,6 +59,8 @@ pub(crate) struct Browser {
     folder: PathBuf,
     label: String,
     entries: Vec<Entry>,
+    /// What was read from the files of this folder so far, by name.
+    inspected: HashMap<OsString, Inspected>,
     /// Indices of the entries that pass the filter.
     visible: Vec<usize>,
     filter: Filter,
@@ -66,7 +72,8 @@ pub(crate) struct Browser {
     error: Option<String>,
     /// The folder the worker was asked for and hasn't answered yet.
     pending: Option<PathBuf>,
-    has_listing: bool,
+    /// How many listings have arrived.
+    listings: u64,
 }
 
 impl Browser {
@@ -78,12 +85,13 @@ impl Browser {
             folder,
             label: String::new(),
             entries: Vec::new(),
+            inspected: HashMap::new(),
             visible: Vec::new(),
             filter: Filter::default(),
             highlighted: 0,
             error: None,
             pending: None,
-            has_listing: false,
+            listings: 0,
         }
     }
 
@@ -105,7 +113,7 @@ impl Browser {
     }
 
     pub(crate) fn has_listing(&self) -> bool {
-        self.has_listing
+        self.listings > 0
     }
 
     /// Whether there is nothing to show besides `../`.
@@ -133,6 +141,41 @@ impl Browser {
     /// Whether this file of the current folder is marked.
     pub(crate) fn is_marked(&self, entry: &Entry) -> bool {
         self.marked.contains(&self.folder.join(&entry.name))
+    }
+
+    /// Keeps the details of a file. Those of a folder left behind come too late.
+    pub(crate) fn file_inspected(&mut self, file: &Path, inspected: Inspected) {
+        if file.parent() == Some(&self.folder)
+            && let Some(name) = file.file_name()
+        {
+            self.inspected.insert(name.to_owned(), inspected);
+        }
+    }
+
+    /// The details of a file of the current folder, once they were read.
+    pub(crate) fn inspected(&self, entry: &Entry) -> Option<&Inspected> {
+        self.inspected.get(&entry.name)
+    }
+
+    /// The files in `rows` whose details weren't read yet, the highlighted one
+    /// first.
+    pub(crate) fn wanted(&self, rows: Range<usize>) -> Wanted {
+        let highlighted = rows.contains(&self.highlighted).then_some(self.highlighted);
+        let others = rows.filter(|&row| row != self.highlighted);
+        let files = highlighted
+            .into_iter()
+            .chain(others)
+            .filter_map(|row| match self.row(row)? {
+                Row::Entry(entry) if entry.kind != EntryKind::Folder => Some(entry),
+                Row::Entry(_) | Row::Parent => None,
+            })
+            .filter(|entry| self.inspected(entry).is_none())
+            .map(|entry| self.folder.join(&entry.name))
+            .collect();
+        Wanted {
+            listing: self.listings,
+            files,
+        }
     }
 
     pub(crate) fn row_count(&self) -> usize {
@@ -226,18 +269,20 @@ impl Browser {
         self.pending = None;
         // The first listing highlights a marked file. Going up highlights the
         // folder that was left.
-        let wanted = if self.has_listing {
+        let wanted = if self.has_listing() {
             (self.folder.parent() == Some(&listing.folder)).then(|| self.folder.clone())
         } else {
             self.first_marked.take()
         };
-        self.has_listing = true;
+        self.listings += 1;
         self.folder = listing.folder;
         self.label = listing.label;
         (self.entries, self.error) = match listing.entries {
             Ok(entries) => (entries, None),
             Err(error) => (Vec::new(), Some(error)),
         };
+        // The files may have changed since.
+        self.inspected.clear();
         self.apply_filter();
 
         let first = self.parent_rows().min(self.row_count().saturating_sub(1));
@@ -297,12 +342,14 @@ pub(crate) mod tests {
             Some(name) => Entry {
                 name: name.into(),
                 kind: EntryKind::Folder,
+                size: None,
             },
             None => Entry {
                 name: (*name).into(),
                 kind: EntryKind::Media(
                     MediaKind::from_path(Path::new(name)).expect("test files are media"),
                 ),
+                size: Some(1_400_000),
             },
         });
         Listing {
@@ -362,6 +409,52 @@ pub(crate) mod tests {
             browser.move_down();
             assert_ne!(browser.highlighted(), before, "no row {target}");
         }
+    }
+
+    #[test]
+    fn only_unread_files_in_the_given_rows_are_wanted() {
+        let mut browser = start(&[]);
+        let wanted = |browser: &Browser, rows| -> Vec<_> {
+            let files = browser.wanted(rows).files.into_iter();
+            files
+                .map(|file| {
+                    let name = file.strip_prefix(folder()).expect("in the folder");
+                    name.to_string_lossy().into_owned()
+                })
+                .collect()
+        };
+        assert_eq!(wanted(&browser, 0..5), ["a.mp4", "b.png", "c.mkv"]);
+        assert_eq!(wanted(&browser, 0..3), ["a.mp4"]);
+        move_to(&mut browser, "c.mkv");
+        assert_eq!(wanted(&browser, 0..5), ["c.mkv", "a.mp4", "b.png"]);
+        assert_eq!(wanted(&browser, 0..3), ["a.mp4"]);
+
+        // A file that can't be read is not tried again either.
+        browser.file_inspected(&folder().join("a.mp4"), Err("rusak"));
+        assert_eq!(wanted(&browser, 0..5), ["c.mkv", "b.png"]);
+        browser.cycle_filter();
+        assert_eq!(wanted(&browser, 0..3), ["b.png"]);
+    }
+
+    #[test]
+    fn details_never_outlive_their_folder() {
+        let mut browser = start(&[]);
+        let entry = |browser: &Browser| match browser.row(2) {
+            Some(Row::Entry(entry)) => entry.clone(),
+            row => panic!("unexpected {row:?}"),
+        };
+        browser.file_inspected(&folder().join("a.mp4"), Err("lama"));
+        assert_eq!(browser.inspected(&entry(&browser)), Some(&Err("lama")));
+
+        move_to(&mut browser, "ekspor/");
+        let request = browser.open_highlighted();
+        answer(&mut browser, request, &["x/", "a.mp4"]);
+        assert_eq!(browser.inspected(&entry(&browser)), None);
+        // An answer that was still on its way when the folder changed.
+        browser.file_inspected(&folder().join("a.mp4"), Err("terlambat"));
+        assert_eq!(browser.inspected(&entry(&browser)), None);
+        browser.file_inspected(&folder().join("ekspor").join("a.mp4"), Err("baru"));
+        assert_eq!(browser.inspected(&entry(&browser)), Some(&Err("baru")));
     }
 
     #[test]

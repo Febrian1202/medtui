@@ -51,6 +51,13 @@ pub(crate) fn change(before: u64, after: u64) -> String {
     format!("{sign}{:.0}%", percent.abs())
 }
 
+/// A frame rate, given in hundredths, such as `24 fps` or `29,97 fps`.
+pub(crate) fn frame_rate(centi_fps: u32) -> String {
+    let rate = format!("{}.{:02}", centi_fps / 100, centi_fps % 100);
+    let rate = rate.trim_end_matches('0').trim_end_matches('.');
+    format!("{} fps", rate.replace('.', ","))
+}
+
 fn decimal(value: f64) -> String {
     format!("{value:.1}").replace('.', ",")
 }
@@ -89,6 +96,15 @@ mod tests {
     fn speed_uses_a_decimal_comma() {
         assert_eq!(speed(2.4), "2,4×");
         assert_eq!(speed(20.0), "20,0×");
+    }
+
+    #[test]
+    fn frame_rates_have_only_the_decimals_they_need() {
+        assert_eq!(frame_rate(2400), "24 fps");
+        assert_eq!(frame_rate(3000), "30 fps");
+        assert_eq!(frame_rate(1250), "12,5 fps");
+        assert_eq!(frame_rate(2997), "29,97 fps");
+        assert_eq!(frame_rate(5), "0,05 fps");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Draws the application state. Nothing here performs I/O or changes state.
 
-use std::{borrow::Cow, path::Path};
+use std::{borrow::Cow, ops::Range, path::Path};
 
 use ratatui::{
     Frame,
@@ -14,11 +14,12 @@ use ratatui::{
 use crate::{
     app::{App, Focus, MIN_SIZE, Obstacle, Selection},
     browser::{Browser, Filter, Row},
-    format,
+    details, format,
+    media::MediaKind,
     queue::{Job, JobState, JobStatus, Outcome, Queue},
     text,
     video::{EXTENSION, FAST_1080P},
-    worker::EntryKind,
+    worker::{Entry, EntryKind},
 };
 
 /// Marks the focused panel. An ANSI color, so it follows the user's theme.
@@ -29,6 +30,9 @@ const STRONG: Style = Style::new().bold();
 const WARNING: Style = Style::new().fg(Color::Yellow);
 const SUCCESS: Style = Style::new().fg(Color::Green);
 const ERROR: Style = Style::new().fg(Color::Red);
+
+/// Stands for a value that a file doesn't have or that can't be read.
+const UNKNOWN: &str = "–";
 
 /// A key and what it does.
 type KeyHint = (&'static str, &'static str);
@@ -76,20 +80,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App) {
         return;
     }
 
-    // The focused queue takes the rows the upper panels can do without.
-    let (upper, queue) = if app.focus() == Focus::Queue {
-        (Constraint::Length(7), Constraint::Fill(1))
-    } else {
-        (Constraint::Fill(1), Constraint::Length(7))
-    };
-    let [header, upper, queue, footer] = frame.area().layout(&Layout::vertical([
-        Constraint::Length(1),
-        upper,
-        queue,
-        Constraint::Length(1),
-    ]));
-    let [file, settings] = upper.layout(&Layout::horizontal([Constraint::Fill(1); 2]));
-
+    let [header, file, settings, queue, footer] = screen_areas(frame.area(), app.focus());
     draw_header(frame, header, app);
     draw_file_panel(frame, file, app);
     draw_settings_panel(frame, settings, app);
@@ -108,6 +99,58 @@ pub(crate) fn draw(frame: &mut Frame, app: &App) {
     if app.is_confirming_quit() {
         draw_quit_dialog(frame, app.queue());
     }
+}
+
+/// The header, the File, Settings and Queue panels, and the footer.
+fn screen_areas(area: Rect, focus: Focus) -> [Rect; 5] {
+    // The focused queue takes the rows the upper panels can do without.
+    let (upper, queue) = if focus == Focus::Queue {
+        (Constraint::Length(7), Constraint::Fill(1))
+    } else {
+        (Constraint::Fill(1), Constraint::Length(7))
+    };
+    let [header, upper, queue, footer] = area.layout(&Layout::vertical([
+        Constraint::Length(1),
+        upper,
+        queue,
+        Constraint::Length(1),
+    ]));
+    let [file, settings] = upper.layout(&Layout::horizontal([Constraint::Fill(1); 2]));
+    [header, file, settings, queue, footer]
+}
+
+/// The list inside the File panel, and the rows about the highlighted file if
+/// there is room for them.
+fn file_areas(panel: Rect) -> (Rect, Option<Rect>) {
+    /// A separator and two lines.
+    const DETAILS: u16 = 3;
+    let inner = panel.inner(Margin::new(1, 1));
+    if inner.height < 3 * DETAILS {
+        return (inner, None);
+    }
+    let [list, details] = inner.layout(&Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(DETAILS),
+    ]));
+    (list, Some(details))
+}
+
+/// The rows of the File panel that are on the screen.
+pub(crate) fn visible_rows(app: &App) -> Range<usize> {
+    if app.is_too_small() {
+        return 0..0;
+    }
+    let [_, file, ..] = screen_areas(app.viewport().into(), app.focus());
+    let (list, _) = file_areas(file);
+    listed_rows(app.browser(), list)
+}
+
+/// The rows that fit in `area`, with the highlight near the middle.
+fn listed_rows(browser: &Browser, area: Rect) -> Range<usize> {
+    let height = usize::from(area.height);
+    let count = browser.row_count();
+    let first = scroll_offset(browser.highlighted(), count, height);
+    first..count.min(first + height)
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -175,20 +218,21 @@ fn draw_file_panel(frame: &mut Frame, area: Rect, app: &App) {
         let count = format!(" {} ditandai ", browser.marked_count());
         block = block.title_bottom(right_label(vec![Span::raw(count)], focused));
     }
-    let inner = block.inner(area);
     frame.render_widget(block, area);
-    draw_file_list(frame, inner, browser, focused);
+    let (list, details) = file_areas(area);
+    draw_file_list(frame, list, browser, focused);
+    if let Some(area) = details {
+        draw_file_details(frame, area.inner(Margin::new(1, 0)), browser);
+    }
 }
 
-/// Draws the rows around the highlight, keeping it near the middle.
 fn draw_file_list(frame: &mut Frame, area: Rect, browser: &Browser, focused: bool) {
-    let height = usize::from(area.height);
-    let count = browser.row_count();
-    let offset = scroll_offset(browser.highlighted(), count, height);
-    for (line, index) in area.rows().zip(offset..count) {
+    let rows = listed_rows(browser, area);
+    let columns = Columns::for_rows(browser, rows.clone());
+    for (line, index) in area.rows().zip(rows) {
         let Some(row) = browser.row(index) else { break };
         let is_highlighted = index == browser.highlighted();
-        draw_row(frame, line, browser, row, is_highlighted);
+        draw_row(frame, line, browser, row, &columns, is_highlighted);
         if is_highlighted {
             frame.buffer_mut().set_style(line, highlight_style(focused));
         }
@@ -197,14 +241,101 @@ fn draw_file_list(frame: &mut Frame, area: Rect, browser: &Browser, focused: boo
     if browser.is_empty() {
         // A blank row separates the message from `../`.
         let [_, message] = area.inner(Margin::new(1, 0)).layout(&Layout::vertical([
-            Constraint::Length(count as u16 + 1),
+            Constraint::Length(browser.row_count() as u16 + 1),
             Constraint::Fill(1),
         ]));
         draw_empty_message(frame, message, browser);
     }
 }
 
-fn draw_row(frame: &mut Frame, area: Rect, browser: &Browser, row: Row, is_highlighted: bool) {
+/// How wide the columns after the names are, in cells.
+struct Columns {
+    size: usize,
+    /// The duration, or the dimensions of an image.
+    value: usize,
+}
+
+impl Columns {
+    /// Wide enough for these rows, so that the columns line up.
+    fn for_rows(browser: &Browser, rows: Range<usize>) -> Self {
+        let mut columns = Self {
+            size: 6,
+            // Enough for most values, so the columns rarely move while they
+            // arrive.
+            value: match browser.filter() {
+                Filter::Images => 9,
+                Filter::All | Filter::Videos => 5,
+            },
+        };
+        for row in rows.filter_map(|index| browser.row(index)) {
+            if let Row::Entry(entry) = row
+                && let EntryKind::Media(_) = entry.kind
+            {
+                columns.size = columns.size.max(text::width(&size_text(entry)));
+                let value = text::width(&value_text(browser, entry));
+                columns.value = columns.value.max(value);
+            }
+        }
+        columns
+    }
+
+    /// The columns of a file, each with a space before it.
+    fn text(&self, browser: &Browser, entry: &Entry) -> String {
+        let (size, value) = (size_text(entry), value_text(browser, entry));
+        let (size_width, value_width) = (self.size, self.value);
+        format!(" {size:>size_width$} {value:>value_width$}")
+    }
+}
+
+fn size_text(entry: &Entry) -> String {
+    entry.size.map_or_else(|| UNKNOWN.into(), format::size)
+}
+
+/// How long a video is, or how large an image if only those are shown. Empty
+/// until it was read.
+fn value_text(browser: &Browser, entry: &Entry) -> String {
+    let shows_images = browser.filter() == Filter::Images;
+    if entry.kind == EntryKind::Media(MediaKind::Image) && !shows_images {
+        return UNKNOWN.into();
+    }
+    let Some(inspected) = browser.inspected(entry) else {
+        return String::new();
+    };
+    let value = inspected.as_ref().ok().and_then(|details| {
+        if shows_images {
+            details.dimensions().map(details::dimensions)
+        } else {
+            details.duration().map(format::clock)
+        }
+    });
+    value.unwrap_or_else(|| UNKNOWN.into())
+}
+
+/// A separator and what is known about the highlighted file.
+fn draw_file_details(frame: &mut Frame, area: Rect, browser: &Browser) {
+    let width = usize::from(area.width);
+    let [first, second] = match browser.row(browser.highlighted()) {
+        Some(Row::Entry(entry)) if entry.kind != EntryKind::Folder => {
+            match browser.inspected(entry) {
+                None => ["Memuat…".into(), String::new()],
+                Some(Ok(details)) => details.lines(width),
+                Some(Err(reason)) => [(*reason).into(), String::new()],
+            }
+        }
+        _ => Default::default(),
+    };
+    let lines = ["─".repeat(width), first, second].map(Line::raw).to_vec();
+    frame.render_widget(Paragraph::new(lines).style(MUTED), area);
+}
+
+fn draw_row(
+    frame: &mut Frame,
+    area: Rect,
+    browser: &Browser,
+    row: Row,
+    columns: &Columns,
+    is_highlighted: bool,
+) {
     // What is left after the margins, the marker, and the check box.
     let room = usize::from(area.width).saturating_sub(7);
     let no_box = Span::raw("   ");
@@ -219,10 +350,20 @@ fn draw_row(frame: &mut Frame, area: Rect, browser: &Browser, row: Row, is_highl
                     let name = format!("{}/", fit(room.saturating_sub(1)));
                     (no_box, Span::styled(name, ACCENT))
                 }
-                EntryKind::Media(_) if browser.is_marked(entry) => {
-                    (Span::styled("[x]", ACCENT), Span::styled(fit(room), STRONG))
+                EntryKind::Media(_) => {
+                    let end = Span::styled(columns.text(browser, entry), MUTED);
+                    let name = fit(room.saturating_sub(end.width()));
+                    let columns = Rect {
+                        width: area.width.saturating_sub(1),
+                        ..area
+                    };
+                    frame.render_widget(Line::from(end).right_aligned(), columns);
+                    if browser.is_marked(entry) {
+                        (Span::styled("[x]", ACCENT), Span::styled(name, STRONG))
+                    } else {
+                        (Span::raw("[ ]"), Span::raw(name))
+                    }
                 }
-                EntryKind::Media(_) => (Span::raw("[ ]"), Span::raw(fit(room))),
             }
         }
     };
@@ -801,9 +942,15 @@ mod tests {
     use super::*;
     use crate::{
         browser::tests::{folder, listing},
+        details::{Details, Inspected},
+        picture::Picture,
         queue::{JobId, JobStatus, Outcome},
         start::Start,
-        video::{job::Compressed, progress::Progress},
+        video::{
+            job::Compressed,
+            probe::{Metadata, Stream},
+            progress::Progress,
+        },
         worker,
     };
 
@@ -883,6 +1030,33 @@ mod tests {
         inside(&render(app, SIZE), 1..39)
     }
 
+    /// The list in the File panel, without the columns after the names.
+    fn listed_names(app: &App) -> Vec<String> {
+        inside(&render(app, SIZE), 1..25)[..10].to_vec()
+    }
+
+    fn inspect(app: &mut App, name: &str, inspected: Inspected) {
+        let file = folder().join(name);
+        app.handle_worker_event(worker::Event::FileInspected(file, inspected));
+    }
+
+    fn video(seconds: u64, streams: Vec<Stream>) -> Inspected {
+        Ok(Details::Video(Metadata {
+            duration: Some(Duration::from_secs(seconds)),
+            streams,
+        }))
+    }
+
+    fn image(size: (u32, u32)) -> Inspected {
+        Ok(Details::Image(Picture {
+            size,
+            format: "PNG",
+            has_alpha: Some(true),
+            profile: None,
+            bits_per_channel: 8,
+        }))
+    }
+
     fn settings_panel(app: &App) -> Vec<String> {
         inside(&render(app, SIZE), 41..79)
     }
@@ -900,7 +1074,41 @@ mod tests {
     #[test]
     fn first_screen_matches_the_wireframe() {
         let mut app = waiting(SIZE, &["liburan_4k.mkv", "demo_produk.mp4"], &[]);
-        answer(&mut app, listing(folder(), NAMES));
+        let mut listing = listing(folder(), NAMES);
+        let sizes = [
+            0,
+            1_400_000,
+            85_000_000,
+            3_800_000,
+            412_000_000,
+            2_100_000,
+            230_000_000,
+            1_200_000_000,
+        ];
+        for (entry, size) in listing.entries.iter_mut().flatten().zip(sizes) {
+            entry.size = Some(size);
+        }
+        answer(&mut app, listing);
+        let codec = |name: &str| Some(name.to_owned());
+        let audio = Stream::Audio {
+            codec: codec("ac3"),
+            layout: Some("5.1(side)".into()),
+        };
+        let subtitle = Stream::Subtitle {
+            codec: codec("hdmv_pgs_subtitle"),
+        };
+        let picture = Stream::Video {
+            codec: codec("hevc"),
+            pixel_format: Some("yuv420p10le".into()),
+            size: Some((3840, 2160)),
+            centi_fps: Some(2400),
+            is_hdr: true,
+        };
+        let streams = vec![picture, audio.clone(), audio, subtitle];
+        inspect(&mut app, "demo_produk.mp4", video(200, Vec::new()));
+        inspect(&mut app, "liburan_4k.mkv", video(724, streams));
+        inspect(&mut app, "rekaman_lama.avi", video(587, Vec::new()));
+        inspect(&mut app, "wawancara.mov", video(2891, Vec::new()));
         // Marked files moved the focus to the settings.
         press(&mut app, KeyCode::BackTab);
 
@@ -913,17 +1121,17 @@ mod tests {
         let files = [
             "      ../",
             "      ekspor/",
-            "  [ ] animasi.gif",
-            "  [x] demo_produk.mp4",
-            "  [ ] foto_tim.jpg",
-            " ▸[x] liburan_4k.mkv",
-            "  [ ] logo_brand.png",
-            "  [ ] rekaman_lama.avi",
-            "  [ ] wawancara.mov",
+            "  [ ] animasi.gif        1,4 MB     –",
+            "  [x] demo_produk.mp4     85 MB 03:20",
+            "  [ ] foto_tim.jpg       3,8 MB     –",
+            " ▸[x] liburan_4k.mkv     412 MB 12:04",
+            "  [ ] logo_brand.png     2,1 MB     –",
+            "  [ ] rekaman_lama.avi   230 MB 09:47",
+            "  [ ] wawancara.mov      1,2 GB 48:11",
             "",
-            "",
-            "",
-            "",
+            " ────────────────────────────────────",
+            " 3840×2160 · HEVC 10-bit HDR · 24 fps",
+            " AC-3 5.1 +1 trek · 1 subtitle PGS",
         ];
         let settings = [
             "Preset        Fast 1080p",
@@ -1028,22 +1236,23 @@ mod tests {
         let names: Vec<_> = names.iter().map(String::as_str).collect();
         let mut app = showing(&names);
         let ends = |app: &App| {
-            let panel = file_panel(app);
-            (panel[0].trim().to_owned(), panel[12].trim().to_owned())
+            let panel = listed_names(app);
+            (panel[0].trim().to_owned(), panel[9].trim().to_owned())
         };
         let expected = |first: &str, last: &str| (first.to_owned(), last.to_owned());
 
-        assert_eq!(ends(&app), expected("../", "[ ] f11.mp4"));
+        assert_eq!(ends(&app), expected("../", "[ ] f08.mp4"));
         for _ in 0..50 {
             press(&mut app, KeyCode::Down);
         }
-        // f50 is in the middle of the 13 rows.
-        assert_eq!(file_panel(&app)[6], " ▸[ ] f50.mp4");
-        assert_eq!(ends(&app), expected("[ ] f44.mp4", "[ ] f56.mp4"));
+        // f50 is in the middle of the 10 rows.
+        assert_eq!(listed_names(&app)[5], " ▸[ ] f50.mp4");
+        assert_eq!(ends(&app), expected("[ ] f45.mp4", "[ ] f54.mp4"));
+        assert_eq!(visible_rows(&app), 46..56);
         for _ in 0..100 {
             press(&mut app, KeyCode::Down);
         }
-        assert_eq!(ends(&app), expected("[ ] f87.mp4", "▸[ ] f99.mp4"));
+        assert_eq!(ends(&app), expected("[ ] f90.mp4", "▸[ ] f99.mp4"));
     }
 
     #[test]
@@ -1068,14 +1277,98 @@ mod tests {
             // The right margin is never written over.
             assert_eq!(buffer[(38, y)].symbol(), " ", "row {y}");
         }
-        let panel = file_panel(&app);
-        assert_eq!(panel[1], "      sebuah_nama_folder_yang_sanga…/");
+        assert_eq!(file_panel(&app)[1], "      sebuah_nama_folder_yang_sanga…/");
+        let panel = listed_names(&app);
         assert_eq!(panel[2], " ▸[x] a\u{fffd}[31mb\u{fffd}c\u{fffd}d.mp4");
         assert!(panel[3].ends_with("….gif"), "{}", panel[3]);
-        assert_eq!(panel[4], "  [ ] sebuah_nama_file_yang_sang….mp4");
+        assert_eq!(panel[4], "  [ ] sebuah_nama_f….mp4");
         assert!(panel[5].ends_with("….mp4"), "{}", panel[5]);
         assert!(panel[6].ends_with("….png"), "{}", panel[6]);
         assert_eq!(buffer[(10, 4)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn details_follow_the_highlight_and_say_when_there_are_none() {
+        let mut app = showing(&["ekspor/", "a.mp4", "b.mp4", "c.png", "d.mp4"]);
+        let details = |app: &App| {
+            let panel = file_panel(app);
+            [11, 12].map(|row| panel[row].trim().to_owned())
+        };
+        assert_eq!(details(&app), ["", ""], "a folder has no details");
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(details(&app), ["Memuat…", ""]);
+        // Of another file, asked for earlier.
+        inspect(&mut app, "b.mp4", Err("Tidak terbaca."));
+        assert_eq!(details(&app), ["Memuat…", ""]);
+        inspect(&mut app, "a.mp4", video(61, Vec::new()));
+        assert_eq!(details(&app), ["Tanpa trek video", "Tanpa audio"]);
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(details(&app), ["Tidak terbaca.", ""]);
+        press(&mut app, KeyCode::Down);
+        inspect(&mut app, "c.png", image((20, 10)));
+        assert_eq!(details(&app), ["20×10 · PNG · transparan", "sRGB · 8-bit"]);
+
+        // Not read, unreadable, and an image among videos.
+        assert_eq!(
+            file_panel(&app)[2..6],
+            [
+                "  [ ] a.mp4              1,4 MB 01:01",
+                "  [ ] b.mp4              1,4 MB     –",
+                " ▸[ ] c.png              1,4 MB     –",
+                "  [ ] d.mp4              1,4 MB",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_image_filter_shows_dimensions_instead_of_durations() {
+        let mut app = showing(&["animasi.gif", "b.mp4", "foto_tim.jpg", "logo_brand.png"]);
+        inspect(&mut app, "animasi.gif", image((480, 270)));
+        inspect(&mut app, "foto_tim.jpg", image((6000, 4000)));
+        inspect(&mut app, "logo_brand.png", Err("Tidak terbaca."));
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(
+            file_panel(&app)[1..4],
+            [
+                " ▸[ ] animasi.gif    1,4 MB   480×270",
+                "  [ ] foto_tim.jpg   1,4 MB 6000×4000",
+                "  [ ] logo_brand.png 1,4 MB         –",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_video_widens_the_column_of_every_row() {
+        let mut app = showing(&["a.mp4", "b.mp4"]);
+        inspect(&mut app, "a.mp4", video(3_745, Vec::new()));
+        inspect(&mut app, "b.mp4", video(5, Vec::new()));
+        assert_eq!(
+            file_panel(&app)[1..3],
+            [
+                " ▸[ ] a.mp4            1,4 MB 1:02:25",
+                "  [ ] b.mp4            1,4 MB   00:05",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_rows_on_the_screen_count_as_visible() {
+        let names: Vec<_> = (0..100).map(|index| format!("f{index:02}.mp4")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut app = showing(&names);
+        assert_eq!(visible_rows(&app), 0..10);
+        app.set_viewport(Size::new(80, 34));
+        assert_eq!(visible_rows(&app), 0..20);
+        app.set_viewport(SIZE);
+        press_tab(&mut app);
+        press_tab(&mut app);
+        // The focused queue leaves no room for the details.
+        assert_eq!(visible_rows(&app), 0..5);
+        app.set_viewport(Size::new(79, 24));
+        assert_eq!(visible_rows(&app), 0..0);
+        assert_eq!(visible_rows(&showing(&[])), 0..1);
     }
 
     #[test]
@@ -1494,7 +1787,7 @@ mod tests {
         assert!(screen[8].starts_with("┏ Antrean ━"), "{}", screen[8]);
         assert!(screen[22].starts_with('┗'), "{}", screen[22]);
         assert_eq!(
-            rows(&render(&app, SIZE), 1..39, 2..7),
+            rows(&render(&app, SIZE), 1..25, 2..7),
             [
                 "  [ ] demo_produk.mp4",
                 "  [ ] foto_tim.jpg",

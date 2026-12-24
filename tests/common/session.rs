@@ -1,6 +1,7 @@
 //! Runs a program in a real pseudo-terminal, as a user would.
 
 use std::{
+    ffi::OsStr,
     io::{Read, Write},
     num::NonZeroU16,
     path::Path,
@@ -36,6 +37,10 @@ impl Session {
     }
 
     pub fn spawn_in(folder: &Path, program: &str, args: &[&str]) -> Self {
+        Self::spawn_with(folder, program, args, None)
+    }
+
+    fn spawn_with(folder: &Path, program: &str, args: &[&str], path: Option<&OsStr>) -> Self {
         let pty = native_pty_system()
             .openpty(size(80, 24))
             .expect("pty opens");
@@ -44,6 +49,9 @@ impl Session {
         command.args(args);
         command.cwd(folder);
         command.env("TERM", "xterm-256color");
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
         let child = pty.slave.spawn_command(command).expect("program starts");
         let writer = pty.master.take_writer().expect("pty is writable");
         let mut reader = pty.master.try_clone_reader().expect("pty is readable");
@@ -82,6 +90,11 @@ impl Session {
     /// Starts medtui in `folder` with `args`.
     pub fn medtui_in(folder: &Path, args: &[&str]) -> Self {
         Self::spawn_in(folder, env!("CARGO_BIN_EXE_medtui"), args)
+    }
+
+    /// Starts medtui in `folder`, looking for FFmpeg only in `path`.
+    pub fn medtui_with_path(folder: &Path, path: &OsStr) -> Self {
+        Self::spawn_with(folder, env!("CARGO_BIN_EXE_medtui"), &[], Some(path))
     }
 
     /// Waits until every one of `texts` is on the screen at the same time.

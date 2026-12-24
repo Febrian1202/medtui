@@ -1,7 +1,15 @@
 //! Child processes that never outlive medtui.
 
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
-use tokio::process::Command;
+use std::{
+    io,
+    process::{Output, Stdio},
+};
+
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+};
 
 /// How much nicer than medtui a child is. The scale ends at 19.
 #[cfg(unix)]
@@ -47,6 +55,55 @@ pub(crate) fn tied_to_app(command: Command) -> CommandWrap {
         command.wrap(process_wrap::tokio::JobObject);
     }
     command
+}
+
+/// Runs `command` to its end, [tied to medtui](tied_to_app), and collects what it
+/// prints.
+///
+/// Dropping the future kills the child and everything it started.
+pub(crate) async fn output(mut command: Command) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut running = Running {
+        child: tied_to_app(command).spawn()?,
+        has_ended: false,
+    };
+    let stdout = running.child.stdout().take().expect("stdout is piped");
+    let stderr = running.child.stderr().take().expect("stderr is piped");
+    // Both pipes are drained at once: a child stalls as soon as one is full.
+    let (stdout, stderr, status) =
+        tokio::try_join!(read_all(stdout), read_all(stderr), running.child.wait())?;
+    running.has_ended = true;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+async fn read_all(mut pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut content = Vec::new();
+    pipe.read_to_end(&mut content).await?;
+    Ok(content)
+}
+
+/// Kills the child's whole group when dropped. [`KillOnDrop`] only kills the
+/// child itself, which may be a launcher.
+struct Running {
+    child: Box<dyn ChildWrapper>,
+    /// Its ID may belong to another process by now.
+    has_ended: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.has_ended {
+            // Only fails if everything has just ended by itself.
+            let _ = self.child.start_kill();
+        }
+    }
 }
 
 /// Lowers the priority before the program starts. Doing it afterwards would miss
@@ -171,16 +228,12 @@ mod tests {
     }
 
     /// Runs `command` to its end, tied to the app, and returns what it prints.
-    fn printed_by_child(mut command: Command) -> String {
-        command.stdout(process::Stdio::piped());
+    fn printed_by_child(command: Command) -> String {
         let output = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime starts")
-            .block_on(async {
-                let child = tied_to_app(command).spawn().expect("starts");
-                Box::into_pin(child.wait_with_output()).await
-            });
+            .block_on(output(command));
         let output = output.expect("runs to its end").stdout;
         String::from_utf8_lossy(&output).trim().to_owned()
     }

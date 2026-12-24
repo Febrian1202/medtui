@@ -18,11 +18,13 @@ use std::{
 
 use tokio::{
     runtime,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::{JoinError, JoinHandle, JoinSet},
 };
 
 use crate::{
+    details::Inspected,
+    inspector::{Inspector, Wanted},
     media::MediaKind,
     queue::{JobId, JobStatus, Outcome},
     stop::{StopReason, StopRequests},
@@ -52,6 +54,8 @@ pub(crate) enum Command {
 pub(crate) enum Event {
     /// The answer to [`Command::OpenFolder`].
     FolderOpened(Listing),
+    /// The details of a file in [`Worker::wanted`].
+    FileInspected(PathBuf, Inspected),
     /// Replaces what was known about a job.
     JobUpdated(JobId, JobStatus),
     /// The last event of every job.
@@ -73,6 +77,8 @@ pub(crate) struct Listing {
 pub(crate) struct Entry {
     pub(crate) name: OsString,
     pub(crate) kind: EntryKind,
+    /// In bytes. `None` for folders, or if it can't be read.
+    pub(crate) size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +95,9 @@ pub(crate) enum EntryKind {
 #[derive(Debug)]
 pub(crate) struct Worker {
     pub(crate) commands: mpsc::Sender<Command>,
+    /// A new value replaces the old one, so scrolling past files leaves no work
+    /// behind.
+    pub(crate) wanted: watch::Sender<Wanted>,
     pub(crate) events: mpsc::Receiver<Event>,
     /// Both are `None` once the thread was stopped.
     ui: Option<sync_mpsc::Sender<()>>,
@@ -110,6 +119,7 @@ impl Worker {
     {
         let (commands, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (event_tx, events) = mpsc::channel(CHANNEL_CAPACITY);
+        let (wanted, wanted_rx) = watch::channel(Wanted::default());
         let (ui, ui_ended) = sync_mpsc::channel();
         let runtime = runtime::Builder::new_current_thread()
             .enable_all()
@@ -123,7 +133,7 @@ impl Worker {
             .spawn(move || {
                 #[cfg(target_os = "macos")]
                 crate::process::kill_orphans();
-                let reason = runtime.block_on(serve(command_rx, event_tx, stop));
+                let reason = runtime.block_on(serve(command_rx, wanted_rx, event_tx, stop));
                 // Waiting for a slow disk to list a folder would be pointless.
                 runtime.shutdown_background();
                 if let Some(reason) = reason {
@@ -138,6 +148,7 @@ impl Worker {
             })?;
         Ok(Self {
             commands,
+            wanted,
             events,
             ui: Some(ui),
             thread: Some(thread),
@@ -182,11 +193,13 @@ impl Drop for Worker {
 /// Never waits for the UI or a disk without also listening to `stop`.
 async fn serve(
     mut commands: mpsc::Receiver<Command>,
+    mut wanted: watch::Receiver<Wanted>,
     events: mpsc::Sender<Event>,
     stop: impl Future<Output = StopReason>,
 ) -> Option<StopReason> {
     let mut stop = pin!(stop);
     let mut listings = JoinSet::new();
+    let mut inspector = Inspector::default();
     let mut running: Option<RunningJob> = None;
 
     let reason = loop {
@@ -211,11 +224,17 @@ async fn serve(
                 }
                 continue;
             }
+            Ok(()) = wanted.changed() => {
+                let wanted = wanted.borrow_and_update().clone();
+                inspector.want(wanted);
+                continue;
+            }
             Some(listing) = listings.join_next() => Event::FolderOpened(returned(listing)),
             Some((id, outcome)) = finished(&mut running) => {
                 running = None;
                 Event::JobFinished(id, outcome)
             }
+            Some((file, inspected)) = inspector.next() => Event::FileInspected(file, inspected),
         };
         tokio::select! {
             biased;
@@ -266,7 +285,7 @@ async fn finished(running: &mut Option<RunningJob>) -> Option<(JobId, Outcome)> 
 }
 
 /// The result of a task, or its panic, which ends the worker and thus the UI.
-fn returned<T>(result: Result<T, JoinError>) -> T {
+pub(crate) fn returned<T>(result: Result<T, JoinError>) -> T {
     result.unwrap_or_else(|error| match error.try_into_panic() {
         Ok(cause) => panic::resume_unwind(cause),
         Err(error) => unreachable!("tasks are never aborted: {error}"),
@@ -354,18 +373,22 @@ fn browsable(entry: &fs::DirEntry) -> Option<Entry> {
         return None;
     }
     let mut file_type = entry.file_type().ok()?;
-    // Only links cost a second lookup, so large folders stay fast.
+    let mut target = None;
     if file_type.is_symlink() {
-        file_type = fs::metadata(entry.path()).ok()?.file_type();
+        let metadata = fs::metadata(entry.path()).ok()?;
+        file_type = metadata.file_type();
+        target = Some(metadata);
     }
-    let kind = if file_type.is_dir() {
-        EntryKind::Folder
+    let (kind, size) = if file_type.is_dir() {
+        (EntryKind::Folder, None)
     } else if file_type.is_file() {
-        EntryKind::Media(MediaKind::from_path(Path::new(&name))?)
+        let kind = EntryKind::Media(MediaKind::from_path(Path::new(&name))?);
+        let metadata = target.or_else(|| entry.metadata().ok());
+        (kind, metadata.map(|metadata| metadata.len()))
     } else {
         return None;
     };
-    Some(Entry { name, kind })
+    Some(Entry { name, kind, size })
 }
 
 fn folder_error(error: &io::Error) -> String {

@@ -152,6 +152,10 @@ impl App {
         self.should_quit
     }
 
+    pub(crate) fn viewport(&self) -> Size {
+        self.viewport
+    }
+
     pub(crate) fn set_viewport(&mut self, viewport: Size) {
         self.viewport = viewport;
     }
@@ -173,6 +177,9 @@ impl App {
     pub(crate) fn handle_worker_event(&mut self, event: worker::Event) {
         match event {
             worker::Event::FolderOpened(listing) => self.browser.folder_opened(listing),
+            worker::Event::FileInspected(file, inspected) => {
+                self.browser.file_inspected(&file, inspected);
+            }
             worker::Event::JobUpdated(id, status) => self.queue.update(id, status),
             worker::Event::JobFinished(id, outcome) => {
                 let is_done = matches!(outcome, Outcome::Compressed(_));

@@ -8,15 +8,18 @@
 //!     title           : Liburan
 //!   Duration: 00:12:04.00, start: 0.000000, bitrate: 4771 kb/s
 //!   Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt709), 3840x2160 [SAR 1:1 DAR 16:9]
+//!     Side data:
+//!       Display Matrix: rotation of 90.00 degrees
 //!   Stream #0:1(eng): Audio: ac3, 48000 Hz, 5.1(side), fltp, 448 kb/s (default)
 //! ```
 //!
 //! Tags are indented further than the lines that matter, so a tag's text can't
-//! pass for one of them.
+//! pass for one of them. Side data is indented like tags, but only the names of
+//! tags are padded to 16 characters.
 
 use std::{collections::BTreeMap, time::Duration};
 
-use super::probe::{Metadata, Stream};
+use super::probe::{Metadata, Stream, is_hdr_transfer, rotated};
 
 /// Parses the description of the first input. Returns `None` if FFmpeg couldn't
 /// open it.
@@ -27,6 +30,7 @@ pub(super) fn parse_log(log: &str) -> Option<Metadata> {
     let mut duration = None;
     // MPEG-TS repeats streams that belong to several programs.
     let mut streams = BTreeMap::new();
+    let mut last = None;
     for line in lines {
         if let Some(rest) = line.strip_prefix("  Duration: ") {
             duration = rest.split(',').next().and_then(parse_duration);
@@ -34,12 +38,30 @@ pub(super) fn parse_log(log: &str) -> Option<Metadata> {
             line.strip_prefix("  Stream #0:").and_then(parse_stream)
         {
             streams.insert(index, stream);
+            last = Some(index);
+        } else if let Some(degrees) = parse_rotation(line)
+            && let Some(stream) = last.and_then(|index| streams.get_mut(&index))
+            && let Stream::Video {
+                size: Some(size), ..
+            } = stream
+        {
+            *size = rotated(*size, degrees);
         }
     }
     Some(Metadata {
         duration,
         streams: streams.into_values().collect(),
     })
+}
+
+/// Parses the line about a video that has to be turned before it is shown.
+fn parse_rotation(line: &str) -> Option<f64> {
+    let text = line.trim_start();
+    let degrees = text
+        .strip_prefix("Display Matrix: rotation of ")
+        // Before FFmpeg 8.
+        .or_else(|| text.strip_prefix("displaymatrix: rotation of "))?;
+    first_word(degrees).parse().ok()
 }
 
 /// Parses `01:02:03.45`. Returns `None` for `N/A`.
@@ -71,6 +93,12 @@ fn parse_stream(text: &str) -> Option<(u32, Stream)> {
                 .get(1)
                 .and_then(|field| known(field.split('(').next()?)),
             size: fields.iter().find_map(|field| parse_size(field)),
+            centi_fps: fields.iter().find_map(|field| parse_frame_rate(field)),
+            // Follows the pixel format: `yuv420p10le(tv, bt2020nc/bt2020/smpte2084)`.
+            is_hdr: fields.iter().skip(1).any(|field| {
+                let transfer = field.trim_end_matches(')').rsplit('/').next();
+                transfer.is_some_and(is_hdr_transfer)
+            }),
         },
         "Audio" => Stream::Audio {
             codec,
@@ -102,6 +130,12 @@ fn parse_size(field: &str) -> Option<(u32, u32)> {
     Some((width.parse().ok()?, height.parse().ok()?))
 }
 
+/// Parses `29.97 fps`.
+fn parse_frame_rate(field: &str) -> Option<u32> {
+    let rate: f64 = field.strip_suffix(" fps")?.parse().ok()?;
+    Some((rate * 100.0).round() as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +145,8 @@ mod tests {
             codec: Some(codec.into()),
             pixel_format: pixel_format.map(Into::into),
             size,
+            centi_fps: None,
+            is_hdr: false,
         }
     }
 
@@ -135,7 +171,7 @@ Input #0, matroska,webm, from 'file:multi.mkv':
                     :   Stream #0:9: Video: fake, yuv420p, 1x1
                     :   Duration: 09:09:09.09
   Duration: 01:02:03.45, start: 0.000000, bitrate: 763 kb/s
-  Stream #0:0: Video: h264 (High), yuv420p(tv, progressive), 320x180 [SAR 1:1 DAR 16:9], 25 fps
+  Stream #0:0: Video: h264 (High), yuv420p(tv, progressive), 320x180 [SAR 1:1 DAR 16:9]
     Metadata:
       DURATION        : 00:00:01.000000000
   Stream #0:1(eng): Audio: aac (LC), 44100 Hz, mono, fltp (default)
@@ -156,13 +192,19 @@ At least one output file must be specified
     #[test]
     fn details_in_brackets_do_not_hide_the_values() {
         let lines = "
-  Stream #0:0[0x1](und): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive), 3840x2160 [SAR 1:1 DAR 16:9], 24 fps
+  Stream #0:0[0x1](und): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive), 3840x2160 [SAR 1:1 DAR 16:9], 23.98 fps, 23.98 tbr
   Stream #0:1: Audio: ac3, 48000 Hz, 5.1(side), fltp, 448 kb/s
 ";
         assert_eq!(
             streams(lines),
             [
-                video("hevc", Some("yuv420p10le"), Some((3840, 2160))),
+                Stream::Video {
+                    codec: Some("hevc".into()),
+                    pixel_format: Some("yuv420p10le".into()),
+                    size: Some((3840, 2160)),
+                    centi_fps: Some(2398),
+                    is_hdr: true,
+                },
                 audio("ac3", Some("5.1(side)")),
             ]
         );
@@ -207,6 +249,31 @@ At least one output file must be specified
                 audio("mp2", Some("stereo")),
             ]
         );
+    }
+
+    #[test]
+    fn a_rotation_turns_the_video_it_follows() {
+        for name in ["Display Matrix", "displaymatrix"] {
+            let lines = format!(
+                "
+  Stream #0:0: Video: h264, yuv420p, 320x180
+    Metadata:
+      Display Matrix  : rotation of 90.00 degrees
+      title           : x
+                      : {name}: rotation of 90.00 degrees
+  Stream #0:1: Video: h264, yuv420p, 320x180
+    Side data:
+      {name}: rotation of -90.00 degrees
+"
+            );
+            assert_eq!(
+                streams(&lines),
+                [
+                    video("h264", Some("yuv420p"), Some((320, 180))),
+                    video("h264", Some("yuv420p"), Some((180, 320))),
+                ]
+            );
+        }
     }
 
     #[test]

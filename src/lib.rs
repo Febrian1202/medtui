@@ -2,11 +2,14 @@
 
 mod app;
 mod browser;
+mod details;
 mod event_loop;
 mod format;
 pub mod headless;
+mod inspector;
 mod media;
 mod messages;
+mod picture;
 mod process;
 mod queue;
 mod start;

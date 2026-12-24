@@ -42,6 +42,12 @@ where
             app.set_viewport(frame.area().as_size());
             ui::draw(frame, &app);
         })?;
+        let wanted = app.browser().wanted(ui::visible_rows(&app));
+        worker.wanted.send_if_modified(|current| {
+            let is_new = *current != wanted;
+            *current = wanted;
+            is_new
+        });
 
         tokio::select! {
             event = input.next() => match event {
