@@ -1,18 +1,23 @@
 //! Terminal UI for compressing videos and converting images locally.
 
 mod app;
+mod browser;
 mod event_loop;
 mod format;
 pub mod headless;
+mod media;
 mod process;
+mod start;
 mod stop;
 pub mod terminal;
+mod text;
 mod ui;
 mod video;
 mod worker;
 
 use std::{
     io::{self, IsTerminal},
+    path::PathBuf,
     process::ExitCode,
 };
 
@@ -28,13 +33,19 @@ use crate::{
 
 /// Opens the TUI and runs it until the user quits or the system asks it to stop.
 ///
+/// One folder in `paths` is opened. Files are marked instead. Without paths the
+/// current folder is shown.
+///
 /// Returns the exit code for the process.
 ///
 /// # Errors
 ///
-/// Fails if there is no interactive terminal, if the terminal stops accepting
-/// input or output, or if the worker thread dies.
-pub fn run() -> anyhow::Result<ExitCode> {
+/// Fails if none of the `paths` can be used, if there is no interactive
+/// terminal, if the terminal stops accepting input or output, or if the worker
+/// thread dies.
+pub fn run(paths: &[PathBuf]) -> anyhow::Result<ExitCode> {
+    // Its errors are printed before the terminal is taken over.
+    let start = start::resolve(paths)?;
     ensure!(
         io::stdout().is_terminal(),
         "medtui butuh terminal interaktif, tetapi outputnya dialihkan"
@@ -53,6 +64,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
             EventStream::new(),
             &mut worker,
             stop.recv(),
+            start,
         )
         .await
     });

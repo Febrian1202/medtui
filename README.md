@@ -4,12 +4,13 @@
 
 Aplikasi terminal untuk mengompres video dan mengonversi gambar di komputer sendiri, tanpa mengunggah file ke mana pun. Ditulis dengan Rust untuk Windows, macOS, dan Linux. Video diproses oleh FFmpeg.
 
-> **Masih dikembangkan.** Saat ini medtui baru bisa mengompres satu video lewat baris perintah. TUI-nya sudah bisa dibuka, tetapi panelnya masih kosong.
+> **Masih dikembangkan.** Saat ini medtui baru bisa mengompres satu video lewat baris perintah. Di TUI, file sudah bisa dijelajahi dan ditandai, tetapi belum bisa diproses.
 
 | Fitur | Status |
 | --- | --- |
 | Kompres satu video dari baris perintah | Bisa dipakai |
-| Pilih file dan kompres dari TUI | Direncanakan |
+| Jelajahi dan tandai file di TUI | Bisa dipakai |
+| Kompres dari TUI | Direncanakan |
 | Antrean banyak video | Direncanakan |
 | Konversi gambar | Direncanakan |
 

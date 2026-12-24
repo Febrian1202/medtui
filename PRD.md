@@ -5,13 +5,13 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.8 |
-| **Tanggal** | 23 Desember 2026 |
+| **Versi Dokumen** | 1.9 |
+| **Tanggal** | 24 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
 | **Status** | Draft / Blueprint Pengembangan |
 
-Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dan dari versi 1.7 di Lampiran G. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
+Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dan dari versi 1.8 di Lampiran H. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
 
 ## 1. Ringkasan Eksekutif & Tujuan Produk
 
@@ -63,11 +63,14 @@ Aplikasi tidak memakai telemetri, jadi semua metrik diukur lewat pengujian. Angk
   * `medtui` membuka TUI di direktori kerja saat ini.
   * `medtui <folder>` membuka TUI di folder tersebut.
   * `medtui <file1> [file2...]` memuat file ke antrean dan membuka panel konfigurasi.
-  * Path yang tidak ada atau tidak didukung menghasilkan pesan error yang jelas. File valid lainnya tetap dimuat.
+  * Path yang tidak ada atau tidak didukung menghasilkan pesan error yang jelas. File valid lainnya tetap dimuat, dan pesannya tampil di panel Pengaturan sampai pengguna mengubah tanda file.
+  * Jika tidak ada path yang valid, TUI tidak dibuka: pesan untuk setiap path ditulis ke `stderr`, dan program keluar dengan kode 1.
+  * Folder hanya bisa dibuka sendirian. Jika dicampur dengan path lain, folder dilewati dengan pesan.
 * **File Explorer & Batch Selection:**
   * Navigasi dengan panah atau `j`/`k`.
-  * Filter tampilan: Gambar, Video, atau Semua.
-  * Seleksi banyak file untuk *batch processing*.
+  * Filter tampilan: Gambar, Video, atau Semua. Folder selalu tampil.
+  * Yang tampil hanya folder, gambar (2.2), dan video berekstensi `mp4`, `m4v`, `mkv`, `webm`, `mov`, `avi`, `3gp`, `ts`, `mts`, `m2ts`, `mpg`, `mpeg`, `wmv`, `flv`, `ogv`, atau `vob`. Nama yang diawali titik disembunyikan.
+  * Seleksi banyak file untuk *batch processing*. File tetap tertandai saat pindah folder, dan jumlah di border menghitung semua file yang ditandai.
   * Metadata ringkas: ukuran, ekstensi, resolusi, dan durasi video.
 * **Pemuatan metadata:** resolusi dan durasi dibaca di latar belakang hanya untuk file yang terlihat, lalu di-cache. Jika FFmpeg belum tersedia, kolom metadata video menampilkan `-` tanpa memunculkan modal unduhan.
 
@@ -674,3 +677,9 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | --- | --- |
 | 2.1.1 | Menambah exit code 129 dan 143 |
 | 2.5.4 | Sisa FFmpeg di macOS dicari di daftar proses, bukan dari PID yang dicatat; sinyal yang diabaikan `nohup` tetap diabaikan |
+
+## Lampiran H. Perubahan dari Versi 1.8
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.1 | Menambah daftar ekstensi video, aturan untuk path yang semuanya salah dan folder yang dicampur dengan file, serta tanda file yang bertahan saat pindah folder |

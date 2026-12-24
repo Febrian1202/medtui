@@ -17,6 +17,7 @@ use tokio::runtime;
 
 use crate::{
     format,
+    media::MediaKind,
     stop::{StopReason, StopRequests},
     video::{
         self,
@@ -27,10 +28,6 @@ use crate::{
         tools::Tools,
     },
 };
-
-const IMAGE_EXTENSIONS: &[&str] = &[
-    "bmp", "gif", "ico", "jpeg", "jpg", "png", "tif", "tiff", "webp",
-];
 
 /// Compresses `file` with the Fast 1080p preset and prints the result's path.
 ///
@@ -127,13 +124,7 @@ async fn convert(
 }
 
 fn is_image(file: &Path) -> bool {
-    file.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            IMAGE_EXTENSIONS
-                .iter()
-                .any(|image| extension.eq_ignore_ascii_case(image))
-        })
+    MediaKind::from_path(file) == Some(MediaKind::Image)
 }
 
 /// Only the first audio track is kept, and subtitles aren't supported yet.

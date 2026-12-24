@@ -5,10 +5,12 @@ use std::{error::Error, io, pin::pin};
 use anyhow::{Context, bail};
 use crossterm::event::Event;
 use ratatui::{Terminal, backend::Backend};
+use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt};
 
 use crate::{
     app::App,
+    start::Start,
     stop::StopReason,
     ui,
     worker::{Command, Worker},
@@ -22,6 +24,7 @@ pub(crate) async fn run<B>(
     input: impl Stream<Item = io::Result<Event>>,
     worker: &mut Worker,
     stop: impl Future<Output = StopReason>,
+    start: Start,
 ) -> anyhow::Result<Option<StopReason>>
 where
     B: Backend,
@@ -29,11 +32,8 @@ where
 {
     let mut input = pin!(input);
     let mut stop = pin!(stop);
-    let mut app = App::new(terminal.size()?);
-    worker
-        .commands
-        .try_send(Command::LocateFolder)
-        .context("worker tidak menerima perintah")?;
+    let mut app = App::new(terminal.size()?, start);
+    send(&worker.commands, app.open_start_folder())?;
 
     while !app.should_quit() {
         terminal.draw(|frame| {
@@ -46,7 +46,10 @@ where
             biased;
             reason = &mut stop => return Ok(Some(reason)),
             event = input.next() => match event {
-                Some(event) => app.handle_terminal_event(&event.context("gagal membaca input")?),
+                Some(event) => {
+                    let event = event.context("gagal membaca input")?;
+                    send(&worker.commands, app.handle_terminal_event(&event))?;
+                }
                 None => bail!("input terminal tertutup"),
             },
             event = worker.events.recv() => match event {
@@ -58,11 +61,20 @@ where
     Ok(None)
 }
 
+/// Never blocks. The app has one request pending at most, so there is room.
+fn send(commands: &mpsc::Sender<Command>, command: Option<Command>) -> anyhow::Result<()> {
+    if let Some(command) = command {
+        commands
+            .try_send(command)
+            .context("worker tidak menerima perintah")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
-    use tokio::sync::mpsc;
     use tokio_stream::pending;
 
     use super::*;
@@ -74,6 +86,14 @@ mod tests {
 
     fn key(code: KeyCode) -> io::Result<Event> {
         Ok(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+    }
+
+    fn start() -> Start {
+        Start {
+            folder: std::env::current_dir().expect("there is a current folder"),
+            marked: Vec::new(),
+            problems: Vec::new(),
+        }
     }
 
     fn never() -> impl Future<Output = StopReason> {
@@ -99,6 +119,7 @@ mod tests {
             input.chain(pending()),
             &mut worker,
             never(),
+            start(),
         ));
 
         assert_eq!(result.expect("loop ends normally"), None);
@@ -117,6 +138,7 @@ mod tests {
             tokio_stream::empty(),
             &mut worker,
             stop,
+            start(),
         ));
 
         let reason = result.expect("stopping is not an error");
@@ -132,6 +154,7 @@ mod tests {
             tokio_stream::empty(),
             &mut worker,
             never(),
+            start(),
         ));
         let error = result.expect_err("nobody can quit without input");
         assert!(error.to_string().contains("input"), "{error}");
@@ -145,7 +168,13 @@ mod tests {
         drop(closed);
         worker.events = events;
 
-        let result = block_on(run(&mut terminal(), pending(), &mut worker, never()));
+        let result = block_on(run(
+            &mut terminal(),
+            pending(),
+            &mut worker,
+            never(),
+            start(),
+        ));
 
         let error = result.expect_err("the UI is useless without its worker");
         assert!(error.to_string().contains("worker"), "{error}");

@@ -310,9 +310,13 @@ fn missing_ffmpeg_stops_with_instructions() {
 #[test]
 fn wrong_arguments_exit_with_code_2() {
     let dir = folder();
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 5] = [
         (&["--preset", "cepat", "a.mp4"], "fast-1080p"),
-        (&["--preset", "fast-1080p"], "FILE"),
+        (&["--preset", "fast-1080p"], "PATH"),
+        (
+            &["--preset", "fast-1080p", "a.mp4", "b.mp4"],
+            "baru bisa satu video per perintah",
+        ),
         (&["--output-dir", ".", "a.mp4"], "--preset"),
         (
             &[

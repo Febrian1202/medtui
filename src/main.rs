@@ -5,8 +5,9 @@ use std::{
 };
 
 use clap::{
-    Parser, ValueEnum,
+    CommandFactory, Parser, ValueEnum,
     builder::{PathBufValueParser, TypedValueParser},
+    error::ErrorKind,
 };
 
 /// Kompres video dan konversi gambar dari terminal.
@@ -14,7 +15,7 @@ use clap::{
 #[command(version)]
 struct Cli {
     /// Kompres tanpa membuka TUI, memakai preset ini.
-    #[arg(long, value_enum, value_name = "NAMA", requires = "file")]
+    #[arg(long, value_enum, value_name = "NAMA", requires = "paths")]
     preset: Option<Preset>,
 
     /// Folder untuk menyimpan hasil [default: folder file asal].
@@ -26,9 +27,10 @@ struct Cli {
     )]
     output_dir: Option<PathBuf>,
 
-    /// Video yang dikompres. Tulis `--` sebelum nama yang diawali `-`.
-    #[arg(requires = "preset")]
-    file: Option<PathBuf>,
+    /// Folder yang dibuka, atau file yang dimuat. Dengan --preset, satu video
+    /// yang dikompres. Tulis `--` sebelum nama yang diawali `-`.
+    #[arg(value_name = "PATH")]
+    paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -42,11 +44,18 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     color_eyre::install().expect("no other error hook is installed");
 
-    let result = match (cli.preset, cli.file) {
-        (Some(Preset::Fast1080p), Some(file)) => {
-            medtui::headless::compress(&file, cli.output_dir.as_deref())
+    let result = match (cli.preset, cli.paths.as_slice()) {
+        (Some(Preset::Fast1080p), [file]) => {
+            medtui::headless::compress(file, cli.output_dir.as_deref())
         }
-        _ => medtui::run(),
+        // Clap already refuses a preset without any path.
+        (Some(Preset::Fast1080p), _) => Cli::command()
+            .error(
+                ErrorKind::TooManyValues,
+                "baru bisa satu video per perintah",
+            )
+            .exit(),
+        (None, paths) => medtui::run(paths),
     };
     match result {
         Ok(code) => code,
@@ -68,9 +77,7 @@ fn existing_folder(path: PathBuf) -> Result<PathBuf, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
-
-    use super::Cli;
+    use super::*;
 
     #[test]
     fn cli_definition_is_valid() {
