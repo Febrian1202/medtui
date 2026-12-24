@@ -4,6 +4,7 @@ use std::{
     env, fs,
     ops::ControlFlow,
     path::{Path, PathBuf},
+    pin::pin,
     time::Duration,
 };
 
@@ -16,6 +17,7 @@ use super::{
     probe::{Metadata, probe},
     progress::Progress,
     tools::Tools,
+    watchdog::Limits,
 };
 
 /// A source that was checked and is ready to be compressed.
@@ -36,6 +38,34 @@ pub(crate) struct Compressed {
     pub(crate) output: PathBuf,
     pub(crate) source_size: u64,
     pub(crate) output_size: u64,
+    pub(crate) shortened: Option<Shortened>,
+}
+
+/// A result that ends well before its source does. FFmpeg calls it a success
+/// when it reaches the end of a file that was cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shortened {
+    pub(crate) output: Duration,
+    pub(crate) source: Duration,
+}
+
+impl Shortened {
+    /// A result may lack this much of its source, and this fraction of it.
+    const TOLERANCE: Duration = Duration::from_secs(1);
+    const TOLERATED_FRACTION: f64 = 0.02;
+
+    /// Compares the video tracks, or the files if a track's end is unknown.
+    /// Returns `None` if there is nothing to compare either.
+    fn check(source: &Metadata, output: &Metadata) -> Option<Self> {
+        let (source, output) = source
+            .video_end
+            .zip(output.video_end)
+            .or(source.duration.zip(output.duration))?;
+        let missing = source.saturating_sub(output);
+        let is_shortened = missing > Self::TOLERANCE
+            && missing.div_duration_f64(source) > Self::TOLERATED_FRACTION;
+        is_shortened.then_some(Self { output, source })
+    }
 }
 
 impl Job {
@@ -98,13 +128,15 @@ impl Job {
         on_progress: impl FnMut(Progress),
         cancel: impl Future<Output = C>,
     ) -> anyhow::Result<ControlFlow<C, Compressed>> {
+        let mut cancel = pin!(cancel);
         let encoded = encode(
             &self.tools,
             &self.source,
             self.part.path(),
             settings,
+            &Limits::DEFAULT,
             on_progress,
-            cancel,
+            cancel.as_mut(),
         );
         if let ControlFlow::Break(reason) = encoded.await? {
             return Ok(ControlFlow::Break(reason));
@@ -112,11 +144,80 @@ impl Job {
         let output_size = fs::metadata(self.part.path())
             .context("FFmpeg tidak menghasilkan file")?
             .len();
+        // A result that can't be read back is not worth losing it over.
+        let result = tokio::select! {
+            biased;
+            reason = cancel => return Ok(ControlFlow::Break(reason)),
+            result = probe(&self.tools, self.part.path()) => result.unwrap_or_default(),
+        };
+        let shortened = Shortened::check(&self.metadata, &result);
         let output = self.part.commit().context("hasil tidak bisa disimpan")?;
         Ok(ControlFlow::Continue(Compressed {
             output,
             source_size: self.source_size,
             output_size,
+            shortened,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(duration: Option<f64>, video_end: Option<f64>) -> Metadata {
+        Metadata {
+            duration: duration.map(Duration::from_secs_f64),
+            video_end: video_end.map(Duration::from_secs_f64),
+            ..Metadata::default()
+        }
+    }
+
+    #[test]
+    fn a_result_is_shortened_only_beyond_both_tolerances() {
+        for (source, output, is_shortened) in [
+            (10.0, 3.4, true),
+            (10.0, 8.9, true),
+            // Only a second, or less.
+            (10.0, 9.0, false),
+            (2.0, 1.5, false),
+            // Only 2%, or less.
+            (100.0, 98.0, false),
+            (100.0, 97.9, true),
+            (3600.0, 3540.0, false),
+            (10.0, 12.0, false),
+            (0.0, 0.0, false),
+        ] {
+            let shortened =
+                Shortened::check(&metadata(Some(source), None), &metadata(Some(output), None));
+            let expected = Shortened {
+                output: Duration::from_secs_f64(output),
+                source: Duration::from_secs_f64(source),
+            };
+            assert_eq!(
+                shortened,
+                is_shortened.then_some(expected),
+                "{output} of {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_lengths_of_the_same_kind_are_compared() {
+        let check = |source, output| Shortened::check(&source, &output).is_some();
+        // Audio that goes on for longer than the video says nothing.
+        assert!(!check(
+            metadata(Some(20.0), Some(5.0)),
+            metadata(Some(20.0), Some(5.0))
+        ));
+        assert!(check(
+            metadata(Some(20.0), Some(20.0)),
+            metadata(Some(20.0), Some(5.0))
+        ));
+        assert!(!check(
+            metadata(Some(20.0), None),
+            metadata(Some(20.0), Some(5.0))
+        ));
+        assert!(!check(metadata(None, None), metadata(Some(3.0), Some(3.0))));
     }
 }

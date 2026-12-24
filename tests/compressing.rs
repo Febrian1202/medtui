@@ -13,7 +13,8 @@ use std::{
 };
 
 use common::{
-    FAST, clip, folder, is_encoding, long_clip, names, part_file, session::Session, wait_until,
+    FAST, clip, folder, is_encoding, long_clip, names, part_file, session::Session, truncated_clip,
+    wait_until,
 };
 
 const STOP_LIMIT: Duration = Duration::from_secs(5);
@@ -131,6 +132,24 @@ fn a_broken_video_fails_with_a_reason_and_leaves_nothing_behind() {
 
     session.wait_for_all(&["✗ a.mp4", "gagal: ", "1 gagal"]);
     assert_eq!(names(dir.path()), ["a.mp4"]);
+}
+
+#[test]
+fn a_truncated_video_is_saved_with_a_warning() {
+    let dir = folder();
+    truncated_clip(dir.path(), "a.mp4", "-movflags +faststart");
+    let mut session = Session::medtui_in(dir.path(), &["a.mp4"]);
+    session.wait_for_all(&["Mulai 1 video"]);
+
+    session.send("\r");
+
+    session.wait_for_all(&[
+        "! a.mp4",
+        "lebih pendek",
+        "1 peringatan",
+        "Hasil 00:03 dari 00:10. File sumber mungkin rusak atau terpotong.",
+    ]);
+    assert_eq!(names(dir.path()), ["a.mp4", "a_converted.mp4"]);
 }
 
 #[test]

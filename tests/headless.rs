@@ -13,7 +13,7 @@ use std::{
 
 use serde_json::Value;
 
-use common::{FAST, clip, folder, medtui, names};
+use common::{FAST, clip, folder, medtui, names, truncated_clip};
 
 fn compress(folder: &Path, args: &[&str]) -> Output {
     medtui(folder, &["--preset", "fast-1080p"])
@@ -352,6 +352,59 @@ fn unknown_duration_shows_processed_time_and_size() {
     assert!(!stderr.contains("sisa"), "{stderr}");
     assert!(!line.contains('%'), "{line}");
     assert_decodes(&dir.path().join("a_converted.mp4"));
+}
+
+/// FFmpeg exits with code 0 for these.
+#[test]
+fn a_truncated_source_is_saved_with_a_warning() {
+    // An MP4 can only be read if its index comes first.
+    for (name, args) in [("a.mp4", "-movflags +faststart"), ("a.mkv", "")] {
+        let dir = folder();
+        truncated_clip(dir.path(), name, args);
+
+        let output = compress(dir.path(), &[name]);
+
+        assert_result(&output, "a_converted.mp4");
+        let stderr = stderr(&output);
+        let warning = "! lebih pendek (00:03 dari 00:10), sumber mungkin rusak";
+        assert!(stderr.lines().any(|line| line == warning), "{stderr}");
+        assert_decodes(&dir.path().join("a_converted.mp4"));
+    }
+}
+
+#[test]
+fn a_source_that_is_whole_gets_no_warning() {
+    let dir = folder();
+    let video = "-f lavfi -i testsrc2=s=320x180:d=2";
+    let audio = "-f lavfi -i sine=d=10";
+    let clips = [
+        // The container is five times as long as the video.
+        ("audio.mkv", format!("{video} {audio} {FAST} -c:a aac")),
+        // Matroska counts a track's duration from the start of the file.
+        (
+            "late.mkv",
+            format!("{audio} -itsoffset 8 {video} -map 1 -map 0 {FAST} -c:a aac"),
+        ),
+        // Timestamps in broadcasts don't start at zero.
+        ("a.ts", format!("{video} {audio} {FAST} -c:a aac -shortest")),
+        // Each frame is shown for ten seconds.
+        (
+            "slides.mp4",
+            format!("-f lavfi -i testsrc2=s=320x180:r=1/10:d=30 {FAST}"),
+        ),
+        // There is nothing to compare with.
+        ("unknown.mkv", format!("{video} {FAST} -f matroska -live 1")),
+    ];
+    for (name, args) in clips {
+        clip(dir.path(), name, &args);
+        let output = compress(dir.path(), &[name]);
+        assert_eq!(output.status.code(), Some(0), "{name}");
+        assert!(
+            !stderr(&output).contains('!'),
+            "{name}: {}",
+            stderr(&output)
+        );
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@ pub(crate) mod output;
 pub(crate) mod probe;
 pub(crate) mod progress;
 pub(crate) mod tools;
+mod watchdog;
 
 /// The adjustable part of an H.264 + AAC encode into MP4.
 #[derive(Debug, Clone, PartialEq, Eq)]

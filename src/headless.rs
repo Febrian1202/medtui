@@ -19,7 +19,11 @@ use crate::{
     media::MediaKind,
     messages::Messages,
     stop::{StopReason, StopRequests},
-    video::{self, job::Job, progress::Progress},
+    video::{
+        self,
+        job::{Job, Shortened},
+        progress::Progress,
+    },
 };
 
 /// How long the last message may take once medtui was asked to stop. Windows
@@ -47,7 +51,10 @@ pub fn compress(file: &Path, output_dir: Option<&Path>) -> anyhow::Result<ExitCo
         .build()
         .context("runtime tidak bisa dimulai")?;
     let messages = Messages::to_stderr().context("thread pesan tidak bisa dimulai")?;
-    let result = match runtime.block_on(convert(file, output_dir, &messages)) {
+    let result = runtime.block_on(convert(file, output_dir, &messages));
+    // Whatever still waits for a slow disk no longer matters.
+    runtime.shutdown_background();
+    let result = match result {
         Ok(ControlFlow::Continue(result)) => result,
         Ok(ControlFlow::Break(reason)) => {
             // FFmpeg and the part file are gone, so only this message is at stake.
@@ -111,12 +118,20 @@ async fn convert(
             return Err(error);
         }
     };
-    messages.send(format!(
+    let mut message = format!(
         "{clear_line}Selesai: {} → {} ({})\n",
         format::size(result.source_size),
         format::size(result.output_size),
         format::change(result.source_size, result.output_size)
-    ));
+    );
+    if let Some(Shortened { output, source }) = result.shortened {
+        message += &format!(
+            "! lebih pendek ({} dari {}), sumber mungkin rusak\n",
+            format::clock(output),
+            format::clock(source)
+        );
+    }
+    messages.send(message);
     Ok(ControlFlow::Continue(result.output))
 }
 
@@ -151,11 +166,16 @@ impl<'a> Reporter<'a> {
     }
 
     fn show(&mut self, progress: &Progress) {
-        let line = progress_line(progress, self.total);
         if self.is_terminal {
+            let line = progress_line(progress, self.total);
             self.messages.offer(format!("{CLEAR_LINE}{line}"));
             return;
         }
+        // A log keeps every line, so how far it came says more than the last step.
+        let progress = &Progress {
+            is_finishing: false,
+            ..*progress
+        };
         if progress.out_time.is_none() {
             return;
         }
@@ -171,6 +191,7 @@ impl<'a> Reporter<'a> {
                 .is_none_or(|logged| logged.elapsed() >= LOG_INTERVAL),
         };
         if is_due {
+            let line = progress_line(progress, self.total);
             self.messages.offer(format!("{line}\n"));
             self.last_logged = Some(Instant::now());
         }
@@ -183,6 +204,9 @@ impl<'a> Reporter<'a> {
 }
 
 fn progress_line(progress: &Progress, total: Option<Duration>) -> String {
+    if progress.is_finishing {
+        return "menyelesaikan file".into();
+    }
     let mut fields = Vec::new();
     if let Some(fraction) = total.and_then(|total| progress.fraction(total)) {
         fields.push(format!("{:.0}%", (fraction * 100.0).floor()));
@@ -211,6 +235,7 @@ mod tests {
             out_time: Some(Duration::from_secs(52)),
             out_size: Some(12_000_000),
             speed: Some(2.0),
+            is_finishing: false,
         };
         assert_eq!(
             progress_line(&progress, Some(Duration::from_secs(100))),
@@ -224,11 +249,23 @@ mod tests {
             out_time: Some(Duration::from_secs(52)),
             out_size: Some(12_000_000),
             speed: Some(2.0),
+            is_finishing: false,
         };
         assert_eq!(
             progress_line(&progress, None),
             "00:52 diproses  12 MB  2,0×"
         );
         assert_eq!(progress_line(&Progress::default(), None), "menyiapkan");
+    }
+
+    #[test]
+    fn the_last_step_has_no_percentage() {
+        let progress = Progress {
+            out_time: Some(Duration::from_secs(99)),
+            is_finishing: true,
+            ..Progress::default()
+        };
+        let total = Some(Duration::from_secs(100));
+        assert_eq!(progress_line(&progress, total), "menyelesaikan file");
     }
 }

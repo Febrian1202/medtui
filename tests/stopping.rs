@@ -131,6 +131,7 @@ fn running_instances_keep_their_part_file() {
 mod unix {
     use std::{
         fs,
+        io::Read,
         os::unix::{fs::PermissionsExt, process::ExitStatusExt},
         thread,
         time::Instant,
@@ -342,5 +343,41 @@ mod unix {
         assert!(output.status.success(), "{output:?}");
         assert!(started.elapsed() > Duration::from_secs(60), "too fast");
         assert_eq!(names(dir.path()), ["a.mp4", "a_converted.mp4"]);
+    }
+
+    /// A paused FFmpeg neither reports progress nor writes, just as if the disk
+    /// it reads from never answered.
+    #[test]
+    #[ignore = "takes two minutes"]
+    fn an_encode_without_progress_fails_after_two_minutes() {
+        let dir = folder();
+        long_clip(dir.path(), "a.mp4");
+        let child = compress_a(dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("medtui starts");
+        let part = part_file(dir.path(), child.id());
+        let mut encoding = Encoding { child, part };
+        wait_until("FFmpeg to write", START_LIMIT, || {
+            std::fs::metadata(&encoding.part).is_ok_and(|part| part.len() > 0)
+        });
+        let paused = Command::new("pkill")
+            .args(["-STOP", "-f"])
+            .arg(encoding.part.file_name().expect("has a name"))
+            .status();
+        assert!(paused.expect("pkill starts").success());
+        let started = Instant::now();
+
+        let mut stderr = String::new();
+        let mut pipe = encoding.child.stderr.take().expect("stderr is piped");
+        pipe.read_to_string(&mut stderr).expect("readable");
+
+        assert_eq!(encoding.wait_for_exit().code(), Some(1));
+        assert!(stderr.contains("macet selama 120 detik"), "{stderr}");
+        let seconds = started.elapsed().as_secs();
+        assert!((118..130).contains(&seconds), "{seconds}");
+        encoding.assert_ffmpeg_stops();
+        assert_eq!(names(dir.path()), ["a.mp4"]);
     }
 }

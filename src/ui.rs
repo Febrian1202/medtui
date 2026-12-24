@@ -18,7 +18,10 @@ use crate::{
     media::MediaKind,
     queue::{Job, JobState, JobStatus, Outcome, Queue},
     text,
-    video::{EXTENSION, FAST_1080P},
+    video::{
+        EXTENSION, FAST_1080P,
+        job::{Compressed, Shortened},
+    },
     worker::{Entry, EntryKind},
 };
 
@@ -573,6 +576,7 @@ fn queue_summary(queue: &Queue) -> Option<Vec<Span<'static>>> {
     let mut spans = Vec::new();
     for (count, result, style) in [
         (totals.compressed, "berhasil", SUCCESS),
+        (totals.with_warning, "peringatan", WARNING),
         (totals.failed, "gagal", ERROR),
         (totals.cancelled, "dibatalkan", MUTED),
     ] {
@@ -639,6 +643,9 @@ fn draw_job_row(frame: &mut Frame, area: Rect, job: &Job, is_highlighted: bool) 
 fn job_symbol(state: &JobState) -> Span<'static> {
     match state {
         JobState::Running | JobState::Cancelling => Span::styled("●", ACCENT),
+        JobState::Finished(Outcome::Compressed(done)) if done.shortened.is_some() => {
+            Span::styled("!", WARNING)
+        }
         JobState::Finished(Outcome::Compressed(_)) => Span::styled("✓", SUCCESS),
         JobState::Finished(Outcome::Failed(_)) => Span::styled("✗", ERROR),
         JobState::Finished(Outcome::Cancelled) => Span::styled("–", MUTED),
@@ -657,6 +664,7 @@ fn job_status(job: &Job, width: usize) -> Line<'static> {
                 format::size(done.output_size),
                 format::change(done.source_size, done.output_size)
             )),
+            Span::styled(done.shortened.map_or("", |_| "  lebih pendek"), WARNING),
         ]),
         JobState::Finished(Outcome::Failed(reasons)) => {
             let message = match reasons.first() {
@@ -675,6 +683,10 @@ fn running_status(status: &JobStatus) -> Line<'static> {
     let Some(out_time) = progress.out_time.filter(|_| status.output.is_some()) else {
         return Line::styled("menyiapkan", MUTED);
     };
+    if progress.is_finishing {
+        // FFmpeg doesn't say how far it is with this.
+        return Line::styled("menyelesaikan file", MUTED);
+    }
     let speed = progress.speed.map(format::speed);
     let known = status
         .duration
@@ -781,6 +793,22 @@ fn job_notes(job: &Job, width: usize) -> Paragraph<'static> {
             lines.extend(warning);
             lines
         }
+        JobState::Finished(Outcome::Compressed(Compressed {
+            shortened: Some(Shortened { output, source }),
+            ..
+        })) => {
+            let message = format!(
+                "! Hasil {} dari {}. File sumber mungkin rusak atau terpotong.",
+                format::clock(*output),
+                format::clock(*source)
+            );
+            let fate = Some("Hasil tetap disimpan.".to_owned());
+            let fate = join([fate, job.status.warning.clone()], " ");
+            vec![
+                Line::styled(fit(&message), WARNING),
+                Line::styled(fit(&fate), MUTED),
+            ]
+        }
         JobState::Finished(Outcome::Compressed(_)) => {
             let mut lines = vec![Line::styled(preset, MUTED)];
             lines.extend(warning);
@@ -835,7 +863,8 @@ fn draw_quit_dialog(frame: &mut Frame, queue: &Queue) {
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
-    let finished = queue.totals().compressed;
+    let totals = queue.totals();
+    let finished = totals.compressed + totals.with_warning;
     let kept = if finished > 0 {
         let kept = format!("{finished} hasil yang sudah selesai tetap disimpan.");
         Line::styled(kept, MUTED)
@@ -947,7 +976,7 @@ mod tests {
         queue::{JobId, JobStatus, Outcome},
         start::Start,
         video::{
-            job::Compressed,
+            job::{Compressed, Shortened},
             probe::{Metadata, Stream},
             progress::Progress,
         },
@@ -1044,6 +1073,7 @@ mod tests {
         Ok(Details::Video(Metadata {
             duration: Some(Duration::from_secs(seconds)),
             streams,
+            ..Metadata::default()
         }))
     }
 
@@ -1662,6 +1692,7 @@ mod tests {
             output: folder().join(output),
             source_size: 85_000_000,
             output_size: 31_000_000,
+            shortened: None,
         })
     }
 
@@ -1679,6 +1710,7 @@ mod tests {
                 out_time: Some(Duration::from_secs(381)),
                 out_size: Some(61_000_000),
                 speed: Some(2.4),
+                is_finishing: false,
             },
         }
     }
@@ -1869,6 +1901,7 @@ mod tests {
             out_time: Some(Duration::from_secs(52)),
             out_size: Some(12_000_000),
             speed: Some(2.0),
+            is_finishing: false,
         };
         update(&mut app, id, status.clone());
         assert_eq!(
@@ -1936,6 +1969,67 @@ mod tests {
         );
         press_tab(&mut app);
         assert_eq!(render(&app, SIZE).buffer()[(3, 17)].fg, Color::Green);
+    }
+
+    /// Like [`compressed`], but only the first 03:24 of 09:47.
+    fn shortened(output: &str) -> Outcome {
+        let Outcome::Compressed(mut done) = compressed(output) else {
+            unreachable!("it was just made");
+        };
+        done.shortened = Some(Shortened {
+            output: Duration::from_secs(204),
+            source: Duration::from_secs(587),
+        });
+        Outcome::Compressed(done)
+    }
+
+    #[test]
+    fn a_shortened_result_is_a_warning_instead_of_a_success() {
+        let (mut app, id) = compressing("rekaman_lama.avi");
+        finish(&mut app, id, shortened("rekaman_lama_converted.mp4"));
+
+        let queue = large_queue(&app);
+        assert_eq!(
+            queue[0],
+            " ▸! rekaman_lama.avi   MP4     85 MB →   31 MB   −64%  lebih pendek"
+        );
+        assert_eq!(
+            queue[10..],
+            [
+                " rekaman_lama.avi → rekaman_lama_converted.mp4",
+                " ! Hasil 03:24 dari 09:47. File sumber mungkin rusak atau terpotong.",
+                " Hasil tetap disimpan.",
+            ]
+        );
+        assert!(screen(&app)[8].ends_with("━ 1 peringatan ━┓"));
+        press_tab(&mut app);
+        let backend = render(&app, SIZE);
+        let buffer = backend.buffer();
+        assert_eq!(buffer[(3, 17)].fg, Color::Yellow);
+        assert_eq!(buffer[(56, 17)].fg, Color::Yellow);
+    }
+
+    #[test]
+    fn a_shortened_result_still_says_which_tracks_it_lacks() {
+        let (mut app, id) = compressing("a.mkv");
+        update(&mut app, id, halfway());
+        finish(&mut app, id, shortened("a_converted.mp4"));
+        assert_eq!(
+            large_queue(&app)[12],
+            " Hasil tetap disimpan. Dibuang: 1 trek audio, 1 subtitle"
+        );
+    }
+
+    #[test]
+    fn a_job_that_only_moves_the_index_is_finishing() {
+        let (mut app, id) = compressing("a.mp4");
+        let mut status = halfway();
+        status.progress.is_finishing = true;
+        update(&mut app, id, status);
+        assert_eq!(
+            large_queue(&app)[0],
+            " ▸● a.mp4              MP4   menyelesaikan file"
+        );
     }
 
     #[test]

@@ -228,7 +228,12 @@ mod tests {
 
     fn lines(streams: Vec<Stream>) -> [String; 2] {
         let duration = None;
-        Details::Video(Metadata { duration, streams }).lines(WIDTH)
+        Details::Video(Metadata {
+            duration,
+            streams,
+            ..Metadata::default()
+        })
+        .lines(WIDTH)
     }
 
     #[test]

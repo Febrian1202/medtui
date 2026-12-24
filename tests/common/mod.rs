@@ -64,6 +64,17 @@ pub fn long_clip(folder: &Path, name: &str) {
     fs::remove_file(folder.join("short.mp4")).expect("removed");
 }
 
+/// Creates a ten second video with sound in `folder` and cuts off the end of the
+/// file. An MP4 can only be read if `args` put its index first.
+pub fn truncated_clip(folder: &Path, name: &str, args: &str) {
+    let input =
+        format!("-f lavfi -i testsrc2=s=640x360:d=10 -f lavfi -i sine=d=10 {FAST} -c:a aac {args}");
+    clip(folder, name, &input);
+    let mut bytes = fs::read(folder.join(name)).expect("readable");
+    bytes.truncate(bytes.len() * 35 / 100);
+    fs::write(folder.join(name), bytes).expect("written");
+}
+
 pub fn wait_until(what: &str, limit: Duration, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + limit;
     while !condition() {

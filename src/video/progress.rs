@@ -11,6 +11,9 @@ pub(crate) struct Progress {
     pub(crate) out_size: Option<u64>,
     /// Encoding speed relative to playback.
     pub(crate) speed: Option<f64>,
+    /// Everything is encoded. What remains is to move the index to the start of
+    /// the file, which takes a while for a large one.
+    pub(crate) is_finishing: bool,
 }
 
 impl Progress {
@@ -34,6 +37,12 @@ pub(super) struct ProgressParser {
 }
 
 impl ProgressParser {
+    /// Says that FFmpeg reached the last step, which only its log tells.
+    pub(super) fn finishing(&mut self) -> Progress {
+        self.current.is_finishing = true;
+        self.current
+    }
+
     /// Takes one line and returns a snapshot when it completes a block.
     pub(super) fn push_line(&mut self, line: &str) -> Option<Progress> {
         let (key, value) = line.split_once('=')?;
@@ -79,7 +88,21 @@ mod tests {
             out_time: Some(Duration::from_secs(seconds)),
             out_size: None,
             speed: Some(speed),
+            is_finishing: false,
         }
+    }
+
+    #[test]
+    fn finishing_lasts_until_the_end() {
+        let mut parser = ProgressParser::default();
+        parser.push_line("out_time_us=1000000");
+        parser.push_line("speed=2x");
+        let finishing = Progress {
+            is_finishing: true,
+            ..at(1, 2.0)
+        };
+        assert_eq!(parser.finishing(), finishing);
+        assert_eq!(parser.push_line("progress=end"), Some(finishing));
     }
 
     #[test]

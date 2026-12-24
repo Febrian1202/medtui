@@ -504,6 +504,7 @@ mod tests {
             output: folder().join("a_converted.mp4"),
             source_size: 2,
             output_size: 1,
+            shortened: None,
         })
     }
 

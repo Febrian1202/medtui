@@ -5,13 +5,13 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.12 |
+| **Versi Dokumen** | 1.13 |
 | **Tanggal** | 25 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
 | **Status** | Draft / Blueprint Pengembangan |
 
-Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dari versi 1.9 di Lampiran I, dari versi 1.10 di Lampiran J, dan dari versi 1.11 di Lampiran K. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
+Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dari versi 1.9 di Lampiran I, dari versi 1.10 di Lampiran J, dari versi 1.11 di Lampiran K, dan dari versi 1.12 di Lampiran L. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
 
 ## 1. Ringkasan Eksekutif & Tujuan Produk
 
@@ -324,7 +324,7 @@ UI menampilkan persentase, kecepatan (misalnya `2.4x`), ETA, dan ringkasan ukura
 * **Nama file sementara:** `<nama_output>.medtui-<pid>.part`, dengan PID aplikasi, agar tidak bertabrakan dengan file pengguna atau instance lain. Sebelum job dimulai, aplikasi menghapus file berpola ini di folder tujuan jika PID-nya sudah tidak berjalan.
 * **Tabrakan nama:** nama output dipesan saat job masuk antrean. Jika sudah dipakai, tambahkan nomor. Contoh: `a.png` dan `a.jpg` ke WebP menjadi `a_converted.webp` dan `a_converted_1.webp`.
 * **File sumber** tidak pernah ditimpa atau dihapus.
-* **Hasil lebih pendek dari sumber:** FFmpeg bisa keluar dengan kode 0 walaupun file sumber terpotong. Sebelum rename, durasi output dibandingkan dengan durasi trek video sumber, atau durasi container jika durasi trek tidak tersedia. Jika output lebih pendek lebih dari 2% **dan** lebih dari 1 detik, file tetap disimpan dan ditandai peringatan, misalnya `lebih pendek (3,4 dtk dari 10 dtk), sumber mungkin rusak`. Pemeriksaan dilewati jika durasi sumber `N/A`. Kedua ambang adalah nilai awal.
+* **Hasil lebih pendek dari sumber:** FFmpeg bisa keluar dengan kode 0 walaupun file sumber terpotong. Sebelum rename, akhir trek video output dibandingkan dengan akhir trek video sumber, keduanya dihitung dari awal file. Durasi trek saja tidak cukup: MKV menghitungnya dari awal file, sedangkan MP4 dari awal trek, sehingga video yang mulai terlambat akan terlihat terpotong. Jika akhir trek salah satunya tidak diketahui, misalnya tanpa `ffprobe`, durasi container keduanya yang dibandingkan. Jika output lebih pendek lebih dari 2% **dan** lebih dari 1 detik, file tetap disimpan dan ditandai peringatan, misalnya `lebih pendek (00:03 dari 00:10), sumber mungkin rusak`. Pemeriksaan dilewati jika durasi sumber `N/A`. Kedua ambang adalah nilai awal.
 * **Hasil lebih besar dari sumber:** file tetap disimpan dan ditandai peringatan `lebih besar (+12%)`. Pengguna bisa mengubah perilaku ini menjadi "buang hasil" di konfigurasi.
 
 #### 2.5.4 Penghentian Proses
@@ -344,6 +344,10 @@ UI menampilkan persentase, kecepatan (misalnya `2.4x`), ETA, dan ringkasan ukura
 **Menulis ke terminal bisa tertahan tanpa batas waktu,** misalnya setelah `Ctrl+S`, atau di Console Host Windows selama teks diseleksi. Thread yang menghentikan FFmpeg tidak boleh ikut menulis ke terminal. Kalau ikut, FFmpeg tetap berjalan dan `.part` tertinggal, karena Windows mematikan aplikasi sekitar 5 detik setelah jendelanya ditutup. Karena itu, di TUI permintaan berhenti diterima oleh worker, bukan thread UI. Jika satu detik setelah pembersihan UI masih tertahan, medtui keluar tanpa mengembalikan tampilan terminal.
 
 **Deteksi macet memakai dua sinyal.** Baris progress saja tidak cukup: FFmpeg tetap mengirimnya saat input macet, dan berhenti mengirimnya saat `+faststart` menulis ulang file di akhir. Selama tahap akhir itu, UI menampilkan status "Menyelesaikan file". Perubahan `.part` dilihat dari ukuran dan waktu modifikasinya. Di Windows, keduanya mungkin terlambat diperbarui selama file masih terbuka, jadi perlu diuji di Fase 1.
+
+Kedua batas dihitung dari jumlah pemeriksaan berkala, bukan dari jam, supaya komputer yang baru bangun dari mode tidur tidak dianggap macet.
+
+**Tahap akhir dan error fatal dikenali dari log FFmpeg,** karena baris progress tidak menyebut keduanya. Tahap akhir ditandai `Starting second pass`. Error fatal ditandai `Terminating thread with return code` (FFmpeg 7 ke atas) atau `Conversion failed!`. Error lain di log, misalnya frame yang rusak, tidak menghentikan FFmpeg.
 
 PID FFmpeg tidak dicatat, karena bisa dipakai ulang oleh sistem. Sisa proses dikenali dari argumennya: argumen yang selalu dipakai medtui, diakhiri file `.part` (2.5.3) yang PID pemiliknya sudah tidak berjalan.
 
@@ -712,3 +716,10 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | --- | --- |
 | 2.1 | Menambah aturan pemuatan metadata: ukuran dibaca bersama isi folder, urutan dan jumlah file yang dibaca, batas waktu, dan kapan cache dikosongkan |
 | 4.1 | Menambah aturan isi baris detail file |
+
+## Lampiran L. Perubahan dari Versi 1.12
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.5.3 | Hasil yang lebih pendek dikenali dari akhir trek video, bukan durasinya, dan peringatannya memakai format waktu yang sama dengan UI |
+| 2.5.4 | Menambah tanda tahap akhir dan error fatal di log FFmpeg, serta cara menghitung batas waktu |

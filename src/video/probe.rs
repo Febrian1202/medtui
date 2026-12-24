@@ -6,13 +6,21 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use tokio::process::Command;
 
-use super::{args::file_url, log::parse_log, printable, tools::Tools};
+use super::{
+    args::file_url,
+    log::{parse_duration, parse_log},
+    printable,
+    tools::Tools,
+};
 use crate::process::output;
 
 /// What the app knows about a source before encoding it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Metadata {
     pub(crate) duration: Option<Duration>,
+    /// When the video track ends, counted from the start of the file. Only
+    /// `ffprobe` tells.
+    pub(crate) video_end: Option<Duration>,
     /// Streams in the order of their index in the file.
     pub(crate) streams: Vec<Stream>,
 }
@@ -146,6 +154,10 @@ struct ReportStream {
     channel_layout: Option<String>,
     avg_frame_rate: Option<String>,
     color_transfer: Option<String>,
+    start_time: Option<String>,
+    duration: Option<String>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
     #[serde(default)]
     side_data_list: Vec<SideData>,
     #[serde(default)]
@@ -165,23 +177,53 @@ struct Disposition {
 
 #[derive(Default, Deserialize)]
 struct ReportFormat {
+    start_time: Option<String>,
     duration: Option<String>,
 }
 
 fn parse_json(json: &[u8]) -> serde_json::Result<Metadata> {
     let report: Report = serde_json::from_slice(json)?;
+    let duration = report.format.duration.as_deref().and_then(parse_seconds);
+    let video_end = video_end(&report);
     let streams: BTreeMap<_, _> = report
         .streams
         .into_iter()
         .map(|stream| (stream.index, stream.into()))
         .collect();
-    let seconds = report.format.duration.as_deref();
     Ok(Metadata {
-        duration: seconds
-            .and_then(|seconds| seconds.parse().ok())
-            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()),
+        duration,
+        video_end,
         streams: streams.into_values().collect(),
     })
+}
+
+/// When the first video track ends, counted from the start of the file.
+fn video_end(report: &Report) -> Option<Duration> {
+    let track = report.streams.iter().find(|stream| {
+        stream.codec_type.as_deref() == Some("video") && stream.disposition.attached_pic == 0
+    })?;
+    // Matroska has no such field, but most programs that write it add a tag,
+    // which counts from the start of the file already.
+    let tagged = || parse_duration(track.tags.get("DURATION")?);
+    let end = track
+        .duration
+        .as_deref()
+        .and_then(parse_seconds)
+        .and_then(|duration| {
+            let start = |text: Option<&str>| -> f64 {
+                text.and_then(|text| text.parse().ok()).unwrap_or_default()
+            };
+            let offset =
+                start(track.start_time.as_deref()) - start(report.format.start_time.as_deref());
+            Duration::try_from_secs_f64(duration.as_secs_f64() + offset).ok()
+        })
+        .or_else(tagged)?;
+    let whole = report.format.duration.as_deref().and_then(parse_seconds);
+    Some(whole.map_or(end, |whole| end.min(whole)))
+}
+
+fn parse_seconds(text: &str) -> Option<Duration> {
+    Duration::try_from_secs_f64(text.parse().ok()?).ok()
 }
 
 /// Parses a fraction such as `30000/1001`. Returns `None` for `0/0`.
@@ -249,6 +291,7 @@ mod tests {
             metadata,
             Metadata {
                 duration: Some(Duration::from_millis(2500)),
+                video_end: None,
                 streams: vec![
                     Stream::Video {
                         codec: Some("h264".into()),
@@ -282,8 +325,8 @@ mod tests {
     #[test]
     fn cover_art_is_not_a_video_track() {
         let metadata = Metadata {
-            duration: None,
             streams: vec![Stream::CoverArt],
+            ..Metadata::default()
         };
         assert!(!metadata.has_video());
     }
@@ -294,6 +337,54 @@ mod tests {
             let json = format!(r#"{{"format": {{"duration": "{duration}"}}}}"#);
             let metadata = parse_json(json.as_bytes()).expect("valid JSON");
             assert_eq!(metadata.duration, None, "{duration}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_video_counts_from_the_start_of_the_file() {
+        let seconds = Duration::from_secs_f64;
+        for (track, format, end) in [
+            (r#""duration": "2""#, r#""duration": "9""#, Some(2.0)),
+            // The track starts late.
+            (
+                r#""start_time": "8", "duration": "12""#,
+                r#""start_time": "0", "duration": "20""#,
+                Some(20.0),
+            ),
+            // The whole file does.
+            (
+                r#""start_time": "1.5", "duration": "10""#,
+                r#""start_time": "1.25", "duration": "11""#,
+                Some(10.25),
+            ),
+            (
+                r#""start_time": "N/A", "duration": "3""#,
+                r#""start_time": "N/A""#,
+                Some(3.0),
+            ),
+            (
+                r#""start_time": "8", "tags": {"DURATION": "00:00:12.500000000"}"#,
+                r#""duration": "20""#,
+                Some(12.5),
+            ),
+            // No track ends after its file.
+            (
+                r#""start_time": "8", "duration": "20""#,
+                r#""duration": "20""#,
+                Some(20.0),
+            ),
+            (r#""duration": "N/A""#, r#""duration": "9""#, None),
+        ] {
+            let json = format!(
+                r#"{{"streams": [
+                    {{"index": 0, "codec_type": "audio", "duration": "99"}},
+                    {{"index": 1, "codec_type": "video", "duration": "99",
+                      "disposition": {{"attached_pic": 1}}}},
+                    {{"index": 2, "codec_type": "video", {track}}}
+                ], "format": {{{format}}}}}"#
+            );
+            let metadata = parse_json(json.as_bytes()).expect("valid JSON");
+            assert_eq!(metadata.video_end, end.map(seconds), "{track}");
         }
     }
 

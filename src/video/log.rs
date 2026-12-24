@@ -50,6 +50,7 @@ pub(super) fn parse_log(log: &str) -> Option<Metadata> {
     }
     Some(Metadata {
         duration,
+        video_end: None,
         streams: streams.into_values().collect(),
     })
 }
@@ -65,7 +66,7 @@ fn parse_rotation(line: &str) -> Option<f64> {
 }
 
 /// Parses `01:02:03.45`. Returns `None` for `N/A`.
-fn parse_duration(text: &str) -> Option<Duration> {
+pub(super) fn parse_duration(text: &str) -> Option<Duration> {
     let mut parts = text.split(':');
     let hours: u64 = parts.next()?.parse().ok()?;
     let minutes: u64 = parts.next()?.parse().ok()?;
@@ -181,6 +182,7 @@ At least one output file must be specified
             parse_log(log),
             Some(Metadata {
                 duration: Some(Duration::from_millis(3_723_450)),
+                video_end: None,
                 streams: vec![
                     video("h264", Some("yuv420p"), Some((320, 180))),
                     audio("aac", Some("mono")),

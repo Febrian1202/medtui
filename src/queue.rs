@@ -60,6 +60,8 @@ impl Job {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Totals {
     pub(crate) compressed: usize,
+    /// Compressed too, but the result needs a look.
+    pub(crate) with_warning: usize,
     pub(crate) failed: usize,
     pub(crate) cancelled: usize,
 }
@@ -109,6 +111,9 @@ impl Queue {
         for job in &self.jobs {
             match &job.state {
                 JobState::Running | JobState::Cancelling => {}
+                JobState::Finished(Outcome::Compressed(done)) if done.shortened.is_some() => {
+                    totals.with_warning += 1;
+                }
                 JobState::Finished(Outcome::Compressed(_)) => totals.compressed += 1,
                 JobState::Finished(Outcome::Failed(_)) => totals.failed += 1,
                 JobState::Finished(Outcome::Cancelled) => totals.cancelled += 1,
@@ -166,6 +171,7 @@ fn cancel(job: &mut Job) -> Option<JobId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::job::Shortened;
 
     fn queue(sources: &[&str]) -> (Queue, Vec<JobId>) {
         let mut queue = Queue::default();
@@ -226,17 +232,27 @@ mod tests {
 
     #[test]
     fn totals_count_each_way_to_end() {
-        let (mut queue, ids) = queue(&["a.mp4", "b.mp4", "c.mp4", "d.mp4"]);
+        let (mut queue, ids) = queue(&["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"]);
         let compressed = Compressed {
             output: "a_converted.mp4".into(),
             source_size: 2,
             output_size: 1,
+            shortened: None,
+        };
+        let shortened = Compressed {
+            shortened: Some(Shortened {
+                output: Duration::from_secs(1),
+                source: Duration::from_secs(9),
+            }),
+            ..compressed.clone()
         };
         queue.finish(ids[0], Outcome::Compressed(compressed));
+        queue.finish(ids[4], Outcome::Compressed(shortened));
         queue.finish(ids[1], Outcome::Failed(Vec::new()));
         queue.finish(ids[2], Outcome::Cancelled);
         let expected = Totals {
             compressed: 1,
+            with_warning: 1,
             failed: 1,
             cancelled: 1,
         };
