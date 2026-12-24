@@ -18,3 +18,7 @@
 - [ ] Panel Antrean membesar saat aktif, dan pilihan di panel lain tidak hilang.
 - [ ] FFmpeg berjalan dengan prioritas lebih rendah daripada UI.
 - [ ] Alur pilih, pantau, dan batal berhasil di Windows, macOS, dan Linux tanpa proses atau file tertinggal.
+
+## Catatan
+
+- Menggambar TUI bisa tertahan selama terminal menahan output (PRD 2.5.4). Penghentian FFmpeg saat aplikasi diminta berhenti tidak boleh menunggu thread UI.

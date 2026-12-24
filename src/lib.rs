@@ -6,6 +6,7 @@ mod event_loop;
 mod format;
 pub mod headless;
 mod media;
+mod messages;
 mod process;
 mod start;
 mod stop;

@@ -313,6 +313,35 @@ mod unix {
         assert_eq!(names(dir.path()), ["a.mp4"]);
     }
 
+    /// `Ctrl+S` makes a terminal hold back output, as selecting text does in
+    /// Windows' console. Writing progress then blocks.
+    #[test]
+    fn a_terminal_that_holds_back_output_does_not_delay_stopping() {
+        let dir = folder();
+        long_clip(dir.path(), "a.mp4");
+        let mut terminal = Terminal::start(dir.path());
+        let mut screen = terminal.pty.master.try_clone_reader().expect("readable");
+        thread::spawn(move || std::io::copy(&mut screen, &mut std::io::sink()));
+        let mut keyboard = terminal.pty.master.take_writer().expect("pty is writable");
+        let mut press = |key| std::io::Write::write_all(&mut keyboard, key).expect("pty accepts");
+        press(b"\x13");
+        // FFmpeg reports progress twice a second.
+        thread::sleep(Duration::from_millis(1500));
+
+        send("TERM", terminal.child.process_id().expect("has a PID"));
+
+        wait_until("the part file to go", STOP_LIMIT, || {
+            names(dir.path()) == ["a.mp4"]
+        });
+        assert!(!is_encoding(&terminal.part), "FFmpeg still runs");
+        if cfg!(target_os = "macos") {
+            // A process there can't finish exiting before its output is read.
+            press(b"\x11");
+        }
+        let status = Terminal::wait_for_exit(&mut *terminal.child);
+        assert_eq!(status.exit_code(), 143, "{status}");
+    }
+
     #[test]
     fn closing_the_terminal_stops_ffmpeg_and_removes_the_part_file() {
         let dir = folder();

@@ -5,13 +5,13 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.9 |
+| **Versi Dokumen** | 1.10 |
 | **Tanggal** | 24 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
 | **Status** | Draft / Blueprint Pengembangan |
 
-Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dan dari versi 1.8 di Lampiran H. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
+Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dan dari versi 1.9 di Lampiran I. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
 
 ## 1. Ringkasan Eksekutif & Tujuan Produk
 
@@ -336,6 +336,8 @@ UI menampilkan persentase, kecepatan (misalnya `2.4x`), ETA, dan ringkasan ukura
 | `out_time_us` tidak bertambah **dan** file `.part` tidak berubah | *Kill* setelah 120 detik, tandai Gagal |
 
 **`PR_SET_PDEATHSIG` terikat ke thread, bukan proses.** FFmpeg ikut mati saat thread yang menjalankannya berhenti. Karena itu, FFmpeg harus dijalankan dari thread yang hidup selama aplikasi berjalan, bukan dari `spawn_blocking`.
+
+**Menulis ke terminal bisa tertahan tanpa batas waktu,** misalnya setelah `Ctrl+S`, atau di Console Host Windows selama teks diseleksi. Thread yang menghentikan FFmpeg tidak boleh ikut menulis ke terminal. Kalau ikut, FFmpeg tetap berjalan dan `.part` tertinggal, karena Windows mematikan aplikasi sekitar 5 detik setelah jendelanya ditutup.
 
 **Deteksi macet memakai dua sinyal.** Baris progress saja tidak cukup: FFmpeg tetap mengirimnya saat input macet, dan berhenti mengirimnya saat `+faststart` menulis ulang file di akhir. Selama tahap akhir itu, UI menampilkan status "Menyelesaikan file". Perubahan `.part` dilihat dari ukuran dan waktu modifikasinya. Di Windows, keduanya mungkin terlambat diperbarui selama file masih terbuka, jadi perlu diuji di Fase 1.
 
@@ -683,3 +685,9 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | Bagian | Perubahan |
 | --- | --- |
 | 2.1 | Menambah daftar ekstensi video, aturan untuk path yang semuanya salah dan folder yang dicampur dengan file, serta tanda file yang bertahan saat pindah folder |
+
+## Lampiran I. Perubahan dari Versi 1.9
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.5.4 | Thread yang menghentikan FFmpeg tidak boleh menulis ke terminal |
