@@ -188,14 +188,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn children_have_a_lower_priority_than_medtui() {
-        // Without arguments, `nice` prints the niceness it was started with.
-        let ours = process::Command::new("nice").output().expect("nice runs");
-        let ours: i32 = String::from_utf8_lossy(&ours.stdout)
+        // The shell prints its own niceness. macOS' `nice` can't do that.
+        let print = ["-c", "ps -o nice= -p $$"];
+        let ours = process::Command::new("sh").args(print).output();
+        let ours = ours.expect("sh runs").stdout;
+        let ours: i32 = String::from_utf8_lossy(&ours)
             .trim()
             .parse()
             .expect("a number");
-        let child = printed_by_child(Command::new("nice"));
-        assert_eq!(child.parse(), Ok((ours + 10).min(19)));
+        let mut command = Command::new("sh");
+        command.args(print);
+        assert_eq!(printed_by_child(command).parse(), Ok((ours + 10).min(19)));
     }
 
     #[cfg(windows)]
