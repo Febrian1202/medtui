@@ -21,7 +21,7 @@
 
 ## Catatan
 
-- Dibuktikan di Linux: aturan tombol dan tampilan lewat unit test, dan alur lengkapnya di terminal sungguhan (PTY) lewat `tests/terminal.rs`. Tes itu juga berjalan di CI macOS, tetapi belum dijalankan untuk perubahan ini. Di Windows baru lolos kompilasi dan lint.
+- Dibuktikan di Linux: aturan tombol dan tampilan lewat unit test, dan alur lengkapnya di terminal sungguhan (PTY) lewat `tests/terminal.rs`. Tesnya juga lolos di CI macOS dan Windows ([run 51581147669](https://github.com/Febrian1202/medtui/actions/runs/51581147669)); tes PTY tidak berjalan di Windows. Di Windows 11, panel File, file dari baris perintah, dan folder tanpa izin dicoba langsung dan sesuai.
 - Folder berisi 1.000 file: dari tombol ditekan sampai layar berubah butuh 0,78 ms (p95, 400 kali tekan, build release).
 - File tersembunyi yang diberikan lewat baris perintah tetap ditandai dan dihitung, tetapi tidak tampil di daftar.
 - Berpindah drive di Windows belum bisa dari panel File. Pakai `medtui D:\`.

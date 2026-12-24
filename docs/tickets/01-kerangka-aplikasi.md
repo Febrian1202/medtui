@@ -4,7 +4,7 @@
 
 **Menunggu:** Tidak ada (bisa langsung dimulai)
 
-**Status:** in-progress
+**Status:** done
 
 **Acuan PRD:** 2.1, 3.1–3.3, 4.1, 4.2
 
@@ -15,12 +15,11 @@
 - [x] `q` dan `Ctrl+C` menutup aplikasi dan memulihkan terminal.
 - [x] Panic yang disengaja dalam tes memulihkan raw mode, layar alternatif, dan kursor.
 - [x] Di bawah 80x24 muncul pesan seperti wireframe layar 9, `q` tetap berfungsi, dan tampilan kembali setelah jendela diperbesar.
-- [ ] Satu tekanan tombol di Windows hanya diproses sekali.
+- [x] Satu tekanan tombol di Windows hanya diproses sekali.
 - [x] UI loop dan worker berkomunikasi lewat channel; tidak ada I/O berat di thread UI.
 - [x] CI menjalankan build, tes, format, dan lint di Windows, macOS, dan Linux.
 
-## Belum terbukti
+## Catatan
 
-- **Satu tekanan tombol di Windows:** event rilis tombol sudah diabaikan dan diuji dengan event tiruan, tetapi belum dicoba di Windows.
-
-Kriteria lain dibuktikan di Linux, dan tesnya lolos di CI ketiga OS ([run 51281008625](https://github.com/Febrian1202/medtui/actions/runs/51281008625)). Tes pemulihan terminal memakai PTY dan hanya berjalan di Linux dan macOS.
+- **Satu tekanan tombol di Windows:** dicoba langsung di Windows 11 (Windows Terminal) pada 24 Desember 2026 dengan build commit `a3ce4b1`. `↓`, `Space`, dan `Tab` masing-masing hanya diproses sekali.
+- Kriteria lain dibuktikan di Linux, dan tesnya lolos di CI ketiga OS ([run 51281008625](https://github.com/Febrian1202/medtui/actions/runs/51281008625)). Tes pemulihan terminal memakai PTY dan hanya berjalan di Linux dan macOS.
