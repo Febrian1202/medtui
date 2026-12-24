@@ -4,154 +4,16 @@
 //! can't show whether the modes were restored.
 #![cfg(unix)]
 
+mod common;
+
 use std::{
     fs,
-    io::{Read, Write},
-    num::NonZeroU16,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    thread,
-    time::{Duration, Instant},
 };
 
-use portable_pty::{Child, CommandBuilder, ExitStatus, PtyPair, PtySize, native_pty_system};
+use common::session::Session;
 use tempfile::TempDir;
-
-const TIMEOUT: Duration = Duration::from_secs(10);
-
-struct Session {
-    // Holds the slave end too, so the terminal modes outlive the child.
-    pty: PtyPair,
-    child: Box<dyn Child + Send + Sync>,
-    writer: Box<dyn Write + Send>,
-    screen: Arc<Mutex<vt100::Parser>>,
-    initial_modes: String,
-}
-
-impl Session {
-    fn spawn(program: &str, args: &[&str]) -> Self {
-        Self::spawn_in(Path::new(env!("CARGO_MANIFEST_DIR")), program, args)
-    }
-
-    fn spawn_in(folder: &Path, program: &str, args: &[&str]) -> Self {
-        let pty = native_pty_system()
-            .openpty(size(80, 24))
-            .expect("pty opens");
-        let initial_modes = modes(&pty);
-        let mut command = CommandBuilder::new(program);
-        command.args(args);
-        command.cwd(folder);
-        command.env("TERM", "xterm-256color");
-        let child = pty.slave.spawn_command(command).expect("program starts");
-        let writer = pty.master.take_writer().expect("pty is writable");
-        let mut reader = pty.master.try_clone_reader().expect("pty is readable");
-
-        let screen = Arc::new(Mutex::new(vt100::Parser::new(cells(24), cells(80), 0)));
-        let sink = Arc::clone(&screen);
-        thread::spawn(move || {
-            let mut chunk = [0; 4096];
-            while let Ok(count @ 1..) = reader.read(&mut chunk) {
-                sink.lock().expect("no panic").process(&chunk[..count]);
-            }
-        });
-        Self {
-            pty,
-            child,
-            writer,
-            screen,
-            initial_modes,
-        }
-    }
-
-    fn medtui() -> Self {
-        let session = Self::spawn(env!("CARGO_BIN_EXE_medtui"), &[]);
-        session.wait_for("the first frame", |screen| {
-            screen.contents().contains("┏ File")
-        });
-        session
-    }
-
-    /// Starts medtui in `folder` with `args`.
-    fn medtui_in(folder: &Path, args: &[&str]) -> Self {
-        Self::spawn_in(folder, env!("CARGO_BIN_EXE_medtui"), args)
-    }
-
-    /// Waits until every one of `texts` is on the screen at the same time.
-    fn wait_for_all(&self, texts: &[&str]) {
-        self.wait_for(&format!("{texts:?}"), |screen| {
-            let contents = screen.contents();
-            texts.iter().all(|text| contents.contains(text))
-        });
-    }
-
-    fn send(&mut self, keys: &str) {
-        self.writer.write_all(keys.as_bytes()).expect("pty accepts");
-        self.writer.flush().expect("pty accepts");
-    }
-
-    fn resize(&self, columns: u16, rows: u16) {
-        self.screen
-            .lock()
-            .expect("no panic")
-            .screen_mut()
-            .set_size(cells(rows), cells(columns));
-        self.pty
-            .master
-            .resize(size(columns, rows))
-            .expect("pty resizes");
-    }
-
-    fn wait_for(&self, what: &str, condition: impl Fn(&vt100::Screen) -> bool) {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            {
-                let parser = self.screen.lock().expect("no panic");
-                if condition(parser.screen()) {
-                    return;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for {what}:\n{}",
-                    parser.screen().contents()
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn wait_for_exit(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("child can be polled") {
-                return status;
-            }
-            assert!(Instant::now() < deadline, "program did not exit");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn assert_full_screen(&self) {
-        self.wait_for("full-screen mode", |screen| {
-            screen.alternate_screen() && screen.hide_cursor()
-        });
-        assert_ne!(modes(&self.pty), self.initial_modes, "raw mode is off");
-    }
-
-    fn assert_restored(&self) {
-        self.wait_for("the normal screen and cursor", |screen| {
-            !screen.alternate_screen() && !screen.hide_cursor()
-        });
-        assert_eq!(modes(&self.pty), self.initial_modes, "raw mode is still on");
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 /// A folder with empty files. Names ending in `/` become folders.
 fn folder_with(names: &[&str]) -> TempDir {
@@ -182,27 +44,6 @@ impl Drop for Locked {
         // Without this the temporary folder can't be removed.
         let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
     }
-}
-
-fn cells(count: u16) -> NonZeroU16 {
-    NonZeroU16::new(count).expect("screen is not empty")
-}
-
-fn size(columns: u16, rows: u16) -> PtySize {
-    PtySize {
-        rows,
-        cols: columns,
-        pixel_width: 0,
-        pixel_height: 0,
-    }
-}
-
-fn modes(pty: &PtyPair) -> String {
-    let termios = pty.master.get_termios().expect("pty has termios");
-    format!(
-        "{:?} {:?} {:?}",
-        termios.input_flags, termios.output_flags, termios.local_flags
-    )
 }
 
 #[test]

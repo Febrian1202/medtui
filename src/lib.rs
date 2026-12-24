@@ -8,6 +8,7 @@ pub mod headless;
 mod media;
 mod messages;
 mod process;
+mod queue;
 mod start;
 mod stop;
 pub mod terminal;
@@ -20,17 +21,17 @@ use std::{
     io::{self, IsTerminal},
     path::PathBuf,
     process::ExitCode,
+    time::Duration,
 };
 
 use anyhow::{Context, ensure};
 use crossterm::event::EventStream;
 use tokio::runtime;
 
-use crate::{
-    stop::{StopReason, StopRequests},
-    terminal::TerminalSession,
-    worker::Worker,
-};
+use crate::{terminal::TerminalSession, worker::Worker};
+
+/// How long the worker may take to notice why the terminal broke.
+const CAUSE_LIMIT: Duration = Duration::from_millis(500);
 
 /// Opens the TUI and runs it until the user quits or the system asks it to stop.
 ///
@@ -52,26 +53,27 @@ pub fn run(paths: &[PathBuf]) -> anyhow::Result<ExitCode> {
         "medtui butuh terminal interaktif, tetapi outputnya dialihkan"
     );
     let runtime = runtime::Builder::new_current_thread()
-        .enable_io()
+        .enable_all()
         .build()
         .context("gagal menyiapkan UI loop")?;
     let mut worker = Worker::spawn().context("gagal menjalankan worker")?;
     let mut session = TerminalSession::start().context("gagal menyiapkan terminal")?;
 
     let result = runtime.block_on(async {
-        let mut stop = StopRequests::listen().context("gagal memantau sinyal")?;
-        event_loop::run(
-            session.terminal(),
-            EventStream::new(),
-            &mut worker,
-            stop.recv(),
-            start,
-        )
-        .await
+        let result =
+            event_loop::run(session.terminal(), EventStream::new(), &mut worker, start).await;
+        if result.is_err() {
+            // A closing terminal breaks the UI, perhaps before the worker hears
+            // about it. Once told to stop, it would never learn the cause.
+            worker.ended_within(CAUSE_LIMIT).await;
+        }
+        result
     });
 
     // Restore first, so the shell is usable even if the worker stops slowly.
     drop(session);
-    worker.stop();
-    Ok(result?.map_or(ExitCode::SUCCESS, StopReason::exit_code))
+    match (worker.stop(), result) {
+        (Some(reason), _) => Ok(reason.exit_code()),
+        (None, result) => result.map(|()| ExitCode::SUCCESS),
+    }
 }

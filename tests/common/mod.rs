@@ -1,9 +1,15 @@
 //! Helpers for tests that run the real medtui and FFmpeg.
+#![allow(dead_code, reason = "every test binary uses only some of them")]
+
+#[cfg(unix)]
+pub mod session;
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use tempfile::TempDir;
@@ -47,4 +53,47 @@ pub fn names(folder: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Creates a source that takes far longer to encode than any test runs. The
+/// picture doesn't move, which keeps an hour of video small.
+pub fn long_clip(folder: &Path, name: &str) {
+    let input = format!("-f lavfi -i smptebars=s=1920x1080:d=10 {FAST}");
+    clip(folder, "short.mp4", &input);
+    clip(folder, name, "-stream_loop 359 -i short.mp4 -c copy");
+    fs::remove_file(folder.join("short.mp4")).expect("removed");
+}
+
+pub fn wait_until(what: &str, limit: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The part file medtui with this PID writes for `a.*`.
+pub fn part_file(folder: &Path, pid: u32) -> PathBuf {
+    folder.join(format!("a_converted.mp4.medtui-{pid}.part"))
+}
+
+/// Whether any process still works on `part`. Its name is unique, because it
+/// contains medtui's PID.
+#[cfg(unix)]
+pub fn is_encoding(part: &Path) -> bool {
+    let output = Command::new("pgrep")
+        .arg("-f")
+        .arg(part.file_name().expect("has a name"))
+        .output()
+        .expect("these tests need pgrep");
+    output.status.success()
+}
+
+/// Whether any process still has `part` open.
+#[cfg(windows)]
+pub fn is_encoding(part: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let exclusive = fs::OpenOptions::new().write(true).share_mode(0).open(part);
+    exclusive.is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
 }

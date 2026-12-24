@@ -1,7 +1,9 @@
 //! Ownership of the terminal's modes: raw mode, alternate screen, and cursor.
 
 use std::{
-    io, panic,
+    io,
+    mem::ManuallyDrop,
+    panic, process,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -19,7 +21,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Puts the terminal in full-screen mode and restores it when dropped.
 #[derive(Debug)]
 pub struct TerminalSession {
-    terminal: DefaultTerminal,
+    /// Never dropped. Ratatui would show the cursor again, which [`restore`]
+    /// already does, and panic if the terminal is gone. The panic can't be
+    /// reported either, so medtui would abort without stopping FFmpeg.
+    terminal: ManuallyDrop<DefaultTerminal>,
 }
 
 impl TerminalSession {
@@ -59,7 +64,19 @@ fn enter() -> io::Result<TerminalSession> {
     terminal::enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
     let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    Ok(TerminalSession { terminal })
+    Ok(TerminalSession {
+        terminal: ManuallyDrop::new(terminal),
+    })
+}
+
+/// Ends the process while another thread is stuck writing to the terminal.
+///
+/// Leaving the alternate screen is a write too, so that has to be skipped.
+pub(crate) fn exit_without_drawing(code: u8) -> ! {
+    // On Windows, the console may block this as well, and it is closing anyway.
+    #[cfg(unix)]
+    let _ = terminal::disable_raw_mode();
+    process::exit(code.into());
 }
 
 /// Undoes every mode change. Does nothing if that already happened.

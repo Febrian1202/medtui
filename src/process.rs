@@ -3,7 +3,13 @@
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use tokio::process::Command;
 
+/// How much nicer than medtui a child is. The scale ends at 19.
+#[cfg(unix)]
+const NICENESS: i32 = 10;
+
 /// Ties `command` to medtui: however medtui ends, the system stops the child.
+///
+/// The child also gets a lower priority, so the UI stays responsive.
 ///
 /// On Linux, the child is tied to the *thread* that spawns it, so spawn it from
 /// one that lives as long as the app and never from `spawn_blocking`. macOS has
@@ -12,6 +18,8 @@ use tokio::process::Command;
 /// Killing the child also kills everything it started. Package managers may
 /// install `ffmpeg` as a launcher that runs the real one.
 pub(crate) fn tied_to_app(command: Command) -> CommandWrap {
+    #[cfg(unix)]
+    let command = with_low_priority(command);
     let mut command = CommandWrap::from(command);
     command.wrap(KillOnDrop);
     #[cfg(unix)]
@@ -30,13 +38,30 @@ pub(crate) fn tied_to_app(command: Command) -> CommandWrap {
     }
     #[cfg(windows)]
     {
-        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
 
         // A console of its own keeps Ctrl+C from reaching FFmpeg.
-        command.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW.0));
+        let flags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
+        command.wrap(process_wrap::tokio::CreationFlags(flags.0));
         // Closed by the system when medtui ends, which kills the job.
         command.wrap(process_wrap::tokio::JobObject);
     }
+    command
+}
+
+/// Lowers the priority before the program starts. Doing it afterwards would miss
+/// threads that already exist, because Linux keeps a priority per thread.
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "std can't set a priority")]
+fn with_low_priority(mut command: Command) -> Command {
+    let lower_priority = || {
+        // SAFETY: takes no pointers. A failure only costs responsiveness.
+        unsafe { nix::libc::nice(NICENESS) };
+        Ok(())
+    };
+    // SAFETY: the closure runs between `fork` and `exec`. It only makes system
+    // calls and neither allocates nor takes locks.
+    unsafe { command.pre_exec(lower_priority) };
     command
 }
 
@@ -143,6 +168,46 @@ mod tests {
     #[test]
     fn processes_of_other_users_are_running() {
         assert!(is_running(if cfg!(windows) { 4 } else { 1 }));
+    }
+
+    /// Runs `command` to its end, tied to the app, and returns what it prints.
+    fn printed_by_child(mut command: Command) -> String {
+        command.stdout(process::Stdio::piped());
+        let output = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime starts")
+            .block_on(async {
+                let child = tied_to_app(command).spawn().expect("starts");
+                Box::into_pin(child.wait_with_output()).await
+            });
+        let output = output.expect("runs to its end").stdout;
+        String::from_utf8_lossy(&output).trim().to_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn children_have_a_lower_priority_than_medtui() {
+        // Without arguments, `nice` prints the niceness it was started with.
+        let ours = process::Command::new("nice").output().expect("nice runs");
+        let ours: i32 = String::from_utf8_lossy(&ours.stdout)
+            .trim()
+            .parse()
+            .expect("a number");
+        let child = printed_by_child(Command::new("nice"));
+        assert_eq!(child.parse(), Ok((ours + 10).min(19)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn children_have_a_lower_priority_than_medtui() {
+        let mut command = Command::new("powershell");
+        command.args([
+            "-NoProfile",
+            "-Command",
+            "(Get-Process -Id $PID).PriorityClass",
+        ]);
+        assert_eq!(printed_by_child(command), "BelowNormal");
     }
 
     #[cfg(unix)]

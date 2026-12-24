@@ -5,61 +5,16 @@
 mod common;
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use common::{FAST, clip, folder, medtui, names};
+use common::{FAST, clip, folder, is_encoding, long_clip, medtui, names, part_file, wait_until};
 
 /// FFmpeg has to be gone this soon after medtui was stopped.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
 const START_LIMIT: Duration = Duration::from_secs(20);
-
-/// Creates a source that takes far longer to encode than any test runs. The
-/// picture doesn't move, which keeps an hour of video small.
-fn long_clip(folder: &Path, name: &str) {
-    let input = format!("-f lavfi -i smptebars=s=1920x1080:d=10 {FAST}");
-    clip(folder, "short.mp4", &input);
-    clip(folder, name, "-stream_loop 359 -i short.mp4 -c copy");
-    fs::remove_file(folder.join("short.mp4")).expect("removed");
-}
-
-fn wait_until(what: &str, limit: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + limit;
-    while !condition() {
-        assert!(Instant::now() < deadline, "timed out waiting: {what}");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// The part file medtui with this PID writes for `a.*`.
-fn part_file(folder: &Path, pid: u32) -> PathBuf {
-    folder.join(format!("a_converted.mp4.medtui-{pid}.part"))
-}
-
-/// Whether any process still works on `part`. Its name is unique, because it
-/// contains medtui's PID.
-#[cfg(unix)]
-fn is_encoding(part: &Path) -> bool {
-    let output = Command::new("pgrep")
-        .arg("-f")
-        .arg(part.file_name().expect("has a name"))
-        .output()
-        .expect("these tests need pgrep");
-    output.status.success()
-}
-
-/// Whether any process still has `part` open.
-#[cfg(windows)]
-fn is_encoding(part: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    let exclusive = fs::OpenOptions::new().write(true).share_mode(0).open(part);
-    exclusive.is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
-}
 
 /// Kills whatever a failed test left behind.
 struct Encoding {
@@ -174,7 +129,12 @@ fn running_instances_keep_their_part_file() {
 
 #[cfg(unix)]
 mod unix {
-    use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+    use std::{
+        fs,
+        os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+        thread,
+        time::Instant,
+    };
 
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 

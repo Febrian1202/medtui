@@ -1,20 +1,23 @@
 //! Draws the application state. Nothing here performs I/O or changes state.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Margin, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     symbols,
     text::{Line, Span},
-    widgets::{Block, BorderType, Paragraph, Wrap},
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
 };
 
 use crate::{
-    app::{App, Focus, MIN_SIZE},
+    app::{App, Focus, MIN_SIZE, Obstacle, Selection},
     browser::{Browser, Filter, Row},
+    format,
+    queue::{Job, JobState, JobStatus, Outcome, Queue},
     text,
+    video::{EXTENSION, FAST_1080P},
     worker::EntryKind,
 };
 
@@ -24,6 +27,8 @@ const ACCENT: Style = Style::new().fg(Color::Cyan);
 const MUTED: Style = Style::new().dim();
 const STRONG: Style = Style::new().bold();
 const WARNING: Style = Style::new().fg(Color::Yellow);
+const SUCCESS: Style = Style::new().fg(Color::Green);
+const ERROR: Style = Style::new().fg(Color::Red);
 
 /// A key and what it does.
 type KeyHint = (&'static str, &'static str);
@@ -51,18 +56,36 @@ const QUEUE_KEYS: &[KeyHint] = &[
     ("?", "bantuan"),
     ("q", "keluar"),
 ];
+const ACTIVE_QUEUE_KEYS: &[KeyHint] = &[
+    ("↑ ↓", "job"),
+    ("c", "batal"),
+    ("L", "log"),
+    ("Tab", "panel"),
+    ("?", "bantuan"),
+    ("q", "keluar"),
+];
 const QUIT_KEY: &[KeyHint] = &[("q", "keluar")];
 
 pub(crate) fn draw(frame: &mut Frame, app: &App) {
     if app.is_too_small() {
-        draw_too_small(frame);
+        if app.is_confirming_quit() {
+            draw_compact_quit_question(frame, app.queue());
+        } else {
+            draw_too_small(frame);
+        }
         return;
     }
 
+    // The focused queue takes the rows the upper panels can do without.
+    let (upper, queue) = if app.focus() == Focus::Queue {
+        (Constraint::Length(7), Constraint::Fill(1))
+    } else {
+        (Constraint::Fill(1), Constraint::Length(7))
+    };
     let [header, upper, queue, footer] = frame.area().layout(&Layout::vertical([
         Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(7),
+        upper,
+        queue,
         Constraint::Length(1),
     ]));
     let [file, settings] = upper.layout(&Layout::horizontal([Constraint::Fill(1); 2]));
@@ -70,17 +93,21 @@ pub(crate) fn draw(frame: &mut Frame, app: &App) {
     draw_header(frame, header, app);
     draw_file_panel(frame, file, app);
     draw_settings_panel(frame, settings, app);
-    let queue_panel = panel(" Antrean ", app.focus() == Focus::Queue);
-    frame.render_widget(queue_panel, queue);
+    draw_queue_panel(frame, queue, app);
 
     let keys = match app.focus() {
         Focus::File => FILE_KEYS,
         Focus::Settings => SETTINGS_KEYS,
+        Focus::Queue if app.queue().has_active() => ACTIVE_QUEUE_KEYS,
         Focus::Queue => QUEUE_KEYS,
     };
     let mut hints = key_hints(keys);
     hints.spans.insert(0, Span::raw(" "));
     frame.render_widget(hints, footer);
+
+    if app.is_confirming_quit() {
+        draw_quit_dialog(frame, app.queue());
+    }
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -107,6 +134,34 @@ fn panel(title: &'static str, focused: bool) -> Block<'static> {
         .title(Span::styled(title, title_style))
 }
 
+/// A label for the right end of a border of a [`panel`].
+fn right_label(mut spans: Vec<Span<'static>>, focused: bool) -> Line<'static> {
+    // One piece of border stays between the label and the corner.
+    let edge = if focused {
+        symbols::line::THICK.horizontal
+    } else {
+        symbols::line::NORMAL.horizontal
+    };
+    spans.push(Span::raw(edge));
+    Line::from(spans).right_aligned()
+}
+
+/// The first row to show so that the highlight stays near the middle.
+fn scroll_offset(highlighted: usize, count: usize, height: usize) -> usize {
+    highlighted
+        .saturating_sub(height / 2)
+        .min(count.saturating_sub(height))
+}
+
+fn highlight_style(focused: bool) -> Style {
+    if focused {
+        // No other colors, so the row follows any theme.
+        Style::reset().bold().reversed()
+    } else {
+        STRONG
+    }
+}
+
 fn draw_file_panel(frame: &mut Frame, area: Rect, app: &App) {
     let browser = app.browser();
     let focused = app.focus() == Focus::File;
@@ -117,15 +172,8 @@ fn draw_file_panel(frame: &mut Frame, area: Rect, app: &App) {
     };
     let mut block = panel(" File ", focused).title_bottom(format!(" Filter: {filter} "));
     if browser.marked_count() > 0 {
-        // One piece of border stays between the count and the corner.
-        let edge = if focused {
-            symbols::line::THICK.horizontal
-        } else {
-            symbols::line::NORMAL.horizontal
-        };
         let count = format!(" {} ditandai ", browser.marked_count());
-        let count = Line::from(vec![Span::raw(count), Span::raw(edge)]);
-        block = block.title_bottom(count.right_aligned());
+        block = block.title_bottom(right_label(vec![Span::raw(count)], focused));
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -136,22 +184,13 @@ fn draw_file_panel(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_file_list(frame: &mut Frame, area: Rect, browser: &Browser, focused: bool) {
     let height = usize::from(area.height);
     let count = browser.row_count();
-    let offset = browser
-        .highlighted()
-        .saturating_sub(height / 2)
-        .min(count.saturating_sub(height));
+    let offset = scroll_offset(browser.highlighted(), count, height);
     for (line, index) in area.rows().zip(offset..count) {
         let Some(row) = browser.row(index) else { break };
         let is_highlighted = index == browser.highlighted();
         draw_row(frame, line, browser, row, is_highlighted);
         if is_highlighted {
-            let style = if focused {
-                // No other colors, so the row follows any theme.
-                Style::reset().bold().reversed()
-            } else {
-                STRONG
-            };
-            frame.buffer_mut().set_style(line, style);
+            frame.buffer_mut().set_style(line, highlight_style(focused));
         }
     }
 
@@ -219,18 +258,113 @@ fn draw_empty_message(frame: &mut Frame, area: Rect, browser: &Browser) {
 }
 
 fn draw_settings_panel(frame: &mut Frame, area: Rect, app: &App) {
-    let block = panel(" Pengaturan ", app.focus() == Focus::Settings);
+    let focused = app.focus() == Focus::Settings;
+    let mut block = panel(" Pengaturan ", focused);
+    if let Some(count) = selection_count(&app.selection()) {
+        block = block.title_top(right_label(vec![Span::raw(count)], focused));
+    }
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
-    draw_problems(frame, inner, app.problems());
+
+    let mut options = option_lines();
+    let [top, problems, start] = inner.layout(&Layout::vertical([
+        Constraint::Length(options.len() as u16),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ]));
+    // Without room for every option and the start line, only the main ones show.
+    if usize::from(inner.height) <= options.len() {
+        options.remove(1);
+        options.truncate(5);
+        frame.render_widget(Paragraph::new(options), inner);
+        return;
+    }
+    frame.render_widget(Paragraph::new(options), top);
+    draw_problems(frame, problems, app.problems());
+    frame.render_widget(start_line(app), start);
+}
+
+/// How many videos and images `Enter` is about.
+fn selection_count(selection: &Selection) -> Option<String> {
+    let videos = selection.videos.len();
+    let images = selection.images;
+    match (videos, images) {
+        (0, 0) => None,
+        (_, 0) => Some(format!(" {videos} video ")),
+        (0, _) => Some(format!(" {images} gambar ")),
+        _ => Some(format!(" {videos} video, {images} gambar ")),
+    }
+}
+
+/// The preset and what it stands for. None of it can be changed yet.
+fn option_lines() -> Vec<Line<'static>> {
+    let option = |label: &str, value: Vec<Span<'static>>| {
+        let mut spans = vec![Span::styled(format!("{label:<14}"), MUTED)];
+        spans.extend(value);
+        Line::from(spans)
+    };
+    let plain = |label, value: String| option(label, vec![Span::raw(value)]);
+
+    let [filled, rest] = slider(FAST_1080P.crf);
+    let quality = vec![
+        Span::raw(format!("CRF {}  ", FAST_1080P.crf)),
+        Span::styled(filled, ACCENT),
+        Span::styled(rest, MUTED),
+    ];
+    vec![
+        plain("Preset", FAST_1080P.name.into()),
+        Line::default(),
+        plain("Format", EXTENSION.to_ascii_uppercase()),
+        plain("Codec", "H.264".into()),
+        option("Kualitas", quality),
+        plain("Kecepatan", FAST_1080P.speed.into()),
+        plain("Resolusi", format!("Maks {}p", FAST_1080P.max_short_side)),
+        plain("Audio", format!("AAC {}k", FAST_1080P.audio_kbps)),
+        plain("Simpan ke", "Folder asal".into()),
+    ]
+}
+
+/// Where `crf` lies from 0 to 51: the part up to the knob, and the part after.
+fn slider(crf: u8) -> [String; 2] {
+    const STEPS: usize = 10;
+    let position = (f64::from(crf) / 51.0 * STEPS as f64).round() as usize;
+    let position = position.min(STEPS);
+    [
+        format!("{}●", "━".repeat(position)),
+        "─".repeat(STEPS - position),
+    ]
+}
+
+/// What `Enter` would do, or why it would do nothing.
+fn start_line(app: &App) -> Line<'static> {
+    let obstacle = match app.next_video() {
+        Ok(_) => {
+            return Line::from(vec![
+                Span::styled("Enter", ACCENT.bold()),
+                Span::raw("  "),
+                Span::styled("Mulai 1 video", STRONG),
+            ]);
+        }
+        Err(obstacle) => obstacle,
+    };
+    let reason = match obstacle {
+        Obstacle::NothingSelected => "Sorot atau tandai satu video dulu.",
+        Obstacle::ImagesSelected => "Gambar belum bisa diproses.",
+        Obstacle::SeveralVideos => "Baru bisa satu video sekali jalan.",
+        Obstacle::JobRunning => "Masih ada video yang diproses.",
+    };
+    Line::styled(reason, MUTED)
 }
 
 /// Lists at the bottom of `area` why paths on the command line were left out.
 fn draw_problems(frame: &mut Frame, area: Rect, problems: &[String]) {
-    const MAX_LINES: usize = 5;
+    let max_lines = usize::from(area.height).min(5);
+    if max_lines == 0 {
+        return;
+    }
     // The last line counts the rest if they don't all fit.
-    let shown = if problems.len() > MAX_LINES {
-        MAX_LINES - 1
+    let shown = if problems.len() > max_lines {
+        max_lines - 1
     } else {
         problems.len()
     };
@@ -264,6 +398,367 @@ fn fit_problem(problem: &str, width: usize) -> String {
     text::truncate(&shortened, width).into_owned()
 }
 
+fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App) {
+    let queue = app.queue();
+    let focused = app.focus() == Focus::Queue;
+    let mut block = panel(" Antrean ", focused);
+    if let Some(summary) = queue_summary(queue) {
+        block = block.title_top(right_label(summary, focused));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(job) = queue.highlighted_job() else {
+        draw_empty_queue(frame, inner.inner(Margin::new(1, 0)));
+        return;
+    };
+    let [list, details] = inner.layout(&Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(4),
+    ]));
+    draw_job_list(frame, list, queue, focused);
+    draw_job_details(frame, details.inner(Margin::new(1, 0)), job);
+}
+
+/// How far the queue is while it works, and how its jobs ended after that.
+fn queue_summary(queue: &Queue) -> Option<Vec<Span<'static>>> {
+    if queue.has_active() {
+        let all = queue.jobs().len();
+        let done = all - queue.active_count();
+        let progress = format!(" {done} dari {all} selesai ");
+        return Some(vec![Span::styled(progress, STRONG)]);
+    }
+    let totals = queue.totals();
+    let mut spans = Vec::new();
+    for (count, result, style) in [
+        (totals.compressed, "berhasil", SUCCESS),
+        (totals.failed, "gagal", ERROR),
+        (totals.cancelled, "dibatalkan", MUTED),
+    ] {
+        if count > 0 {
+            spans.push(Span::raw(if spans.is_empty() { " " } else { "  " }));
+            spans.push(Span::styled(format!("{count} {result}"), style));
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.push(Span::raw(" "));
+    Some(spans)
+}
+
+fn draw_empty_queue(frame: &mut Frame, area: Rect) {
+    let lines = [
+        "Antrean kosong.",
+        "",
+        "Hasil disimpan di folder file asal dengan akhiran _converted.",
+        "File asal tidak pernah diubah.",
+    ];
+    let lines: Vec<_> = lines.into_iter().map(Line::raw).collect();
+    frame.render_widget(Paragraph::new(lines).style(MUTED), area);
+}
+
+fn draw_job_list(frame: &mut Frame, area: Rect, queue: &Queue, focused: bool) {
+    let jobs = queue.jobs();
+    let offset = scroll_offset(queue.highlighted(), jobs.len(), usize::from(area.height));
+    let shown = jobs.iter().enumerate().skip(offset);
+    for (line, (index, job)) in area.rows().zip(shown) {
+        let is_highlighted = index == queue.highlighted();
+        draw_job_row(frame, line, job, is_highlighted);
+        if is_highlighted {
+            frame.buffer_mut().set_style(line, highlight_style(focused));
+        }
+    }
+}
+
+fn draw_job_row(frame: &mut Frame, area: Rect, job: &Job, is_highlighted: bool) {
+    // The columns line up across rows. The last cell stays free as a margin.
+    let column = |start: u16| Rect {
+        x: area.x.saturating_add(start),
+        width: area.width.saturating_sub(start + 1),
+        ..area
+    };
+    let marker = if is_highlighted { "▸" } else { " " };
+    let name = file_name(&job.source);
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::raw(marker),
+        job_symbol(&job.state),
+        Span::raw(" "),
+        Span::raw(text::truncate(&name, 18)),
+    ]);
+    frame.render_widget(line, column(0));
+    let format = Span::styled(EXTENSION.to_ascii_uppercase(), MUTED);
+    frame.render_widget(format, column(23));
+    let status = column(29);
+    let line = job_status(job, usize::from(status.width));
+    frame.render_widget(line, status);
+}
+
+fn job_symbol(state: &JobState) -> Span<'static> {
+    match state {
+        JobState::Running | JobState::Cancelling => Span::styled("●", ACCENT),
+        JobState::Finished(Outcome::Compressed(_)) => Span::styled("✓", SUCCESS),
+        JobState::Finished(Outcome::Failed(_)) => Span::styled("✗", ERROR),
+        JobState::Finished(Outcome::Cancelled) => Span::styled("–", MUTED),
+    }
+}
+
+/// The part of a job's row that says how far it is or how it ended.
+fn job_status(job: &Job, width: usize) -> Line<'static> {
+    match &job.state {
+        JobState::Running => running_status(&job.status),
+        JobState::Cancelling => Line::styled("membatalkan", MUTED),
+        JobState::Finished(Outcome::Compressed(done)) => Line::from(vec![
+            Span::styled(format!("{:>7} →", format::size(done.source_size)), MUTED),
+            Span::raw(format!(
+                "{:>8}   {}",
+                format::size(done.output_size),
+                format::change(done.source_size, done.output_size)
+            )),
+        ]),
+        JobState::Finished(Outcome::Failed(reasons)) => {
+            let message = match reasons.first() {
+                Some(reason) => format!("gagal: {}", reason.trim_end_matches(':')),
+                None => "gagal".into(),
+            };
+            Line::styled(text::truncate(&message, width).into_owned(), ERROR)
+        }
+        JobState::Finished(Outcome::Cancelled) => Line::styled("dibatalkan", MUTED),
+    }
+}
+
+fn running_status(status: &JobStatus) -> Line<'static> {
+    let progress = status.progress;
+    // FFmpeg only runs once the output has a name.
+    let Some(out_time) = progress.out_time.filter(|_| status.output.is_some()) else {
+        return Line::styled("menyiapkan", MUTED);
+    };
+    let speed = progress.speed.map(format::speed);
+    let known = status
+        .duration
+        .and_then(|total| Some((progress.fraction(total)?, total)));
+    let Some((fraction, total)) = known else {
+        let processed = format!("{} diproses", format::clock(out_time));
+        let size = progress.out_size.map(format::size);
+        return Line::raw(join([Some(processed), size, speed], "  "));
+    };
+
+    const BAR: usize = 20;
+    let filled = (fraction * BAR as f64) as usize;
+    let percent = format!("{}%", (fraction * 100.0) as u8);
+    let left = progress
+        .remaining(total)
+        .map(|left| format!("sisa {}", format::clock(left)));
+    Line::from(vec![
+        Span::styled("━".repeat(filled), ACCENT),
+        Span::styled("─".repeat(BAR - filled), MUTED),
+        Span::styled(format!("{percent:>5}"), STRONG),
+        Span::raw("  "),
+        Span::styled(join([speed, left], "  "), MUTED),
+    ])
+}
+
+/// The known parts, with `separator` between them.
+fn join(parts: impl IntoIterator<Item = Option<String>>, separator: &str) -> String {
+    let known: Vec<_> = parts.into_iter().flatten().collect();
+    known.join(separator)
+}
+
+/// The name of a file, safe to draw.
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    text::sanitize(&name).into_owned()
+}
+
+/// A separator, the job's files, and two rows of notes.
+fn draw_job_details(frame: &mut Frame, area: Rect, job: &Job) {
+    let [separator, names, notes] = area.layout(&Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ]));
+    let width = usize::from(area.width);
+    frame.render_widget(Line::styled("─".repeat(width), MUTED), separator);
+    frame.render_widget(job_files(job, width), names);
+    frame.render_widget(job_notes(job, width), notes);
+}
+
+/// `<source> → <output>`, or only the source if there is no output to name.
+fn job_files(job: &Job, width: usize) -> Line<'static> {
+    let source = file_name(&job.source);
+    let output = match &job.state {
+        JobState::Running | JobState::Cancelling => job.status.output.as_deref(),
+        JobState::Finished(Outcome::Compressed(done)) => Some(done.output.as_path()),
+        JobState::Finished(Outcome::Failed(_) | Outcome::Cancelled) => None,
+    };
+    let Some(output) = output.map(file_name) else {
+        return Line::raw(text::truncate(&source, width).into_owned());
+    };
+
+    const ARROW: &str = " → ";
+    let room = width.saturating_sub(text::width(ARROW));
+    // A name may use what the other one leaves, and always half.
+    let source_room = room.saturating_sub(text::width(&output)).max(room / 2);
+    let source = text::truncate(&source, source_room).into_owned();
+    let output_room = room.saturating_sub(text::width(&source));
+    let output = text::truncate(&output, output_room).into_owned();
+    Line::from(vec![
+        Span::raw(source),
+        Span::styled(ARROW, MUTED),
+        Span::raw(output),
+    ])
+}
+
+/// The settings and progress of a job, its warning, or why it ended early.
+fn job_notes(job: &Job, width: usize) -> Paragraph<'static> {
+    let fit = |line: &str| text::truncate(line, width).into_owned();
+    let preset = format!(
+        "{} · CRF {} · AAC {}k",
+        FAST_1080P.name, FAST_1080P.crf, FAST_1080P.audio_kbps
+    );
+    let warning = job
+        .status
+        .warning
+        .as_ref()
+        .map(|warning| Line::styled(fit(&format!("! {warning}")), WARNING));
+    let lines = match &job.state {
+        JobState::Running | JobState::Cancelling => {
+            let progress = job.status.progress;
+            let position = progress.out_time.map(|out_time| {
+                let done = format::clock(out_time);
+                match job.status.duration {
+                    Some(total) => format!("{done} dari {}", format::clock(total)),
+                    None => format!("{done} diproses"),
+                }
+            });
+            let written = progress
+                .out_size
+                .map(|size| format!("{} ditulis", format::size(size)));
+            let summary = join([Some(preset), position, written], " · ");
+            let mut lines = vec![Line::styled(summary, MUTED)];
+            lines.extend(warning);
+            lines
+        }
+        JobState::Finished(Outcome::Compressed(_)) => {
+            let mut lines = vec![Line::styled(preset, MUTED)];
+            lines.extend(warning);
+            lines
+        }
+        JobState::Finished(Outcome::Failed(reasons)) => {
+            let reasons: Vec<_> = reasons.iter().filter(|line| !line.is_empty()).collect();
+            // A single long reason gets both rows.
+            if let [reason] = reasons[..] {
+                return Paragraph::new(reason.clone()).wrap(Wrap { trim: true });
+            }
+            let last = &reasons[reasons.len().saturating_sub(2)..];
+            last.iter().map(|line| Line::raw(fit(line))).collect()
+        }
+        JobState::Finished(Outcome::Cancelled) => {
+            let message = "Dibatalkan. File sementara sudah dihapus.";
+            vec![Line::styled(message, MUTED)]
+        }
+    };
+    Paragraph::new(lines)
+}
+
+/// Asks over the dimmed panels whether to stop the running job and quit.
+fn draw_quit_dialog(frame: &mut Frame, queue: &Queue) {
+    let screen = frame.area();
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    frame.buffer_mut().set_style(screen, dim);
+
+    let (width, height) = (58, 11);
+    let area = Rect {
+        x: screen.x + screen.width.saturating_sub(width) / 2,
+        y: screen.y + screen.height.saturating_sub(height).div_ceil(2),
+        width,
+        height,
+    }
+    .intersection(screen);
+    // A wide character left of the dialog would cover its border.
+    if area.x > screen.x {
+        for y in area.top()..area.bottom() {
+            let cell = &mut frame.buffer_mut()[(area.x - 1, y)];
+            if text::width(cell.symbol()) > 1 {
+                cell.set_symbol(" ");
+            }
+        }
+    }
+
+    let block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(ACCENT)
+        .title(Span::styled(" Keluar sekarang? ", ACCENT.bold()));
+    let inner = block.inner(area).inner(Margin::new(2, 0));
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let finished = queue.totals().compressed;
+    let kept = if finished > 0 {
+        let kept = format!("{finished} hasil yang sudah selesai tetap disimpan.");
+        Line::styled(kept, MUTED)
+    } else {
+        Line::default()
+    };
+    let lines = vec![
+        Line::default(),
+        Line::raw(active_jobs(queue)),
+        Line::raw("Proses dibatalkan dan file sementaranya dihapus."),
+        Line::default(),
+        kept,
+        Line::default(),
+        Line::default(),
+        Line::from(vec![
+            Span::styled("n", ACCENT.bold()),
+            Span::raw("  "),
+            Span::styled("Lanjutkan proses", STRONG),
+            Span::raw("      "),
+            Span::styled("y", ERROR.bold()),
+            Span::raw("  "),
+            Span::styled("Batalkan, lalu keluar", ERROR),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn active_jobs(queue: &Queue) -> String {
+    format!("{} video sedang diproses.", queue.active_count())
+}
+
+/// The quit question for terminals too small for the dialog.
+fn draw_compact_quit_question(frame: &mut Frame, queue: &Queue) {
+    let area = frame.area();
+    let title = Line::styled("Keluar sekarang?", ACCENT.bold());
+    let jobs = Line::raw(active_jobs(queue));
+    let answers = Line::from(vec![
+        Span::styled("n", ACCENT.bold()),
+        Span::styled(" lanjutkan  ", MUTED),
+        Span::styled("y", ERROR.bold()),
+        Span::styled(" batalkan, lalu keluar", MUTED),
+    ]);
+
+    // Drop the least important lines first so the answers stay visible.
+    let lines = match area.height {
+        0..=1 => vec![answers],
+        2 => vec![title, answers],
+        3..=4 => vec![title, jobs, answers],
+        _ => vec![title, Line::default(), jobs, Line::default(), answers],
+    };
+    draw_centered(frame, lines, 5);
+}
+
+/// Draws a message of up to `rows` lines in the middle of a terminal too small
+/// for the panels.
+fn draw_centered(frame: &mut Frame, lines: Vec<Line<'_>>, rows: u16) {
+    let area = frame.area();
+    // On narrow terminals the text wraps and needs every row there is.
+    let height = if area.width < 40 { area.height } else { rows };
+    let message = Paragraph::new(lines).centered().wrap(Wrap { trim: true });
+    let [centered] = area.layout(&Layout::vertical([Constraint::Max(height)]).flex(Flex::Center));
+    frame.render_widget(message, centered);
+}
+
 fn draw_too_small(frame: &mut Frame) {
     let area = frame.area();
     let title = Line::styled("Terminal terlalu kecil", WARNING.bold());
@@ -280,11 +775,7 @@ fn draw_too_small(frame: &mut Frame) {
         4..=5 => vec![title, sizes, jobs, quit],
         _ => vec![title, Line::default(), sizes, jobs, Line::default(), quit],
     };
-    let message = Paragraph::new(lines).centered().wrap(Wrap { trim: true });
-    // On narrow terminals the text wraps and needs every row there is.
-    let height = if area.width < 40 { area.height } else { 6 };
-    let [centered] = area.layout(&Layout::vertical([Constraint::Max(height)]).flex(Flex::Center));
-    frame.render_widget(message, centered);
+    draw_centered(frame, lines, 6);
 }
 
 fn key_hints(keys: &[KeyHint]) -> Line<'static> {
@@ -302,13 +793,17 @@ fn key_hints(keys: &[KeyHint]) -> Line<'static> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Size, style::Modifier};
 
     use super::*;
     use crate::{
         browser::tests::{folder, listing},
+        queue::{JobId, JobStatus, Outcome},
         start::Start,
+        video::{job::Compressed, progress::Progress},
         worker,
     };
 
@@ -411,9 +906,9 @@ mod tests {
 
         let mut expected = vec![format!("{:<80}", " medtui  ~/Videos/raw")];
         expected.push(format!(
-            "┏ File {}┓╭ Pengaturan {}╮",
+            "┏ File {}┓╭ Pengaturan {} 2 video ─╮",
             "━".repeat(32),
-            "─".repeat(26)
+            "─".repeat(16)
         ));
         let files = [
             "      ../",
@@ -430,14 +925,37 @@ mod tests {
             "",
             "",
         ];
-        expected.extend(files.map(|row| format!("┃{row:<38}┃│{}│", " ".repeat(38))));
+        let settings = [
+            "Preset        Fast 1080p",
+            "",
+            "Format        MP4",
+            "Codec         H.264",
+            "Kualitas      CRF 22  ━━━━●──────",
+            "Kecepatan     veryfast",
+            "Resolusi      Maks 1080p",
+            "Audio         AAC 160k",
+            "Simpan ke     Folder asal",
+            "",
+            "",
+            "",
+            "Baru bisa satu video sekali jalan.",
+        ];
+        let rows = files.iter().zip(settings);
+        expected.extend(rows.map(|(file, option)| format!("┃{file:<38}┃│ {option:<36} │")));
         expected.push(format!(
             "┗ Filter: semua {} 2 ditandai ━┛╰{}╯",
             "━".repeat(10),
             "─".repeat(38)
         ));
         expected.push(format!("╭ Antrean {}╮", "─".repeat(69)));
-        expected.extend(vec![format!("│{}│", " ".repeat(78)); 5]);
+        let queue = [
+            "Antrean kosong.",
+            "",
+            "Hasil disimpan di folder file asal dengan akhiran _converted.",
+            "File asal tidak pernah diubah.",
+            "",
+        ];
+        expected.extend(queue.map(|row| format!("│ {row:<76} │")));
         expected.push(format!("╰{}╯", "─".repeat(78)));
         expected.push(format!(
             "{:<80}",
@@ -649,29 +1167,53 @@ mod tests {
     }
 
     #[test]
-    fn problems_from_the_command_line_are_at_the_bottom_of_the_settings() {
+    fn problems_from_the_command_line_are_above_the_start_line() {
         let problems = ["hilang.mp4: tidak ditemukan".to_owned()];
         let mut app = waiting(SIZE, &["a.mp4"], &problems);
         answer(&mut app, listing(folder(), &["a.mp4"]));
 
         let panel = settings_panel(&app);
-        assert_eq!(panel[12], " ! hilang.mp4: tidak ditemukan");
-        assert!(panel[..12].iter().all(String::is_empty), "{panel:?}");
-        assert_eq!(render(&app, SIZE).buffer()[(42, 14)].fg, Color::Yellow);
+        assert_eq!(panel[11], " ! hilang.mp4: tidak ditemukan");
+        assert_eq!(panel[12], " Enter  Mulai 1 video");
+        assert!(panel[9..11].iter().all(String::is_empty), "{panel:?}");
+        assert_eq!(render(&app, SIZE).buffer()[(42, 13)].fg, Color::Yellow);
     }
 
     #[test]
-    fn at_most_five_lines_of_problems_are_shown() {
+    fn problems_use_only_the_rows_between_the_options_and_the_start_line() {
         let problems: Vec<_> = (1..=8).map(|n| format!("x{n}: tidak ditemukan")).collect();
-        let five = settings_panel(&waiting(SIZE, &[], &problems[..5]));
-        assert_eq!(five[8], " ! x1: tidak ditemukan");
-        assert_eq!(five[12], " ! x5: tidak ditemukan");
+        let three = settings_panel(&waiting(SIZE, &[], &problems[..3]));
+        assert_eq!(three[9], " ! x1: tidak ditemukan");
+        assert_eq!(three[11], " ! x3: tidak ditemukan");
 
-        let eight = settings_panel(&waiting(SIZE, &[], &problems));
-        assert_eq!(eight[7], "");
-        assert_eq!(eight[8], " ! x1: tidak ditemukan");
-        assert_eq!(eight[11], " ! x4: tidak ditemukan");
-        assert_eq!(eight[12], " ! dan 4 path lain dilewati");
+        let five = settings_panel(&waiting(SIZE, &[], &problems[..5]));
+        assert_eq!(five[8], " Simpan ke     Folder asal");
+        assert_eq!(five[9], " ! x1: tidak ditemukan");
+        assert_eq!(five[10], " ! x2: tidak ditemukan");
+        assert_eq!(five[11], " ! dan 3 path lain dilewati");
+        assert_eq!(five[12], " Sorot atau tandai satu video dulu.");
+    }
+
+    #[test]
+    fn taller_terminals_show_at_most_five_lines_of_problems() {
+        let size = Size::new(80, 32);
+        let problems: Vec<_> = (1..=8).map(|n| format!("x{n}: tidak ditemukan")).collect();
+        // The start line is the last of the 21 rows inside the panel.
+        let panel = |problems| {
+            let backend = render(&waiting(size, &[], problems), size);
+            rows(&backend, 41..79, 2..23)
+        };
+
+        let five = panel(&problems[..5]);
+        assert_eq!(five[15], " ! x1: tidak ditemukan");
+        assert_eq!(five[19], " ! x5: tidak ditemukan");
+
+        let eight = panel(&problems);
+        assert_eq!(eight[14], "");
+        assert_eq!(eight[15], " ! x1: tidak ditemukan");
+        assert_eq!(eight[18], " ! x4: tidak ditemukan");
+        assert_eq!(eight[19], " ! dan 4 path lain dilewati");
+        assert_eq!(eight[20], " Sorot atau tandai satu video dulu.");
     }
 
     #[test]
@@ -683,9 +1225,9 @@ mod tests {
         ];
         let app = waiting(SIZE, &[], &problems);
         let panel = settings_panel(&app);
-        assert_eq!(panel[10], " ! …buran/hilang.mp4: tidak ditemukan");
-        assert_eq!(panel[11], " ! …kspor lama: folder, buka terpisah");
-        assert_eq!(panel[12], " ! a.mp4: Too many levels of symboli…");
+        assert_eq!(panel[9], " ! …buran/hilang.mp4: tidak ditemukan");
+        assert_eq!(panel[10], " ! …kspor lama: folder, buka terpisah");
+        assert_eq!(panel[11], " ! a.mp4: Too many levels of symboli…");
         for line in screen(&app) {
             assert_eq!(line.chars().count(), 80, "{line}");
         }
@@ -706,7 +1248,7 @@ mod tests {
         press_tab(&mut app);
         let screen = lines(&render(&app, SIZE));
         assert!(screen[1].contains("╭ Pengaturan ─"), "{}", screen[1]);
-        assert!(screen[16].starts_with("┏ Antrean ━"), "{}", screen[16]);
+        assert!(screen[8].starts_with("┏ Antrean ━"), "{}", screen[8]);
         // Cancel keys stay hidden while no job is running.
         assert_eq!(
             screen[23].trim_end(),
@@ -769,6 +1311,666 @@ mod tests {
     fn tiny_terminals_do_not_panic() {
         for size in [Size::new(1, 1), Size::new(3, 2), Size::new(0, 0)] {
             render(&app(size), size);
+        }
+    }
+
+    /// The given cells of each row, without trailing spaces.
+    fn rows(
+        backend: &TestBackend,
+        columns: std::ops::Range<u16>,
+        rows: std::ops::Range<u16>,
+    ) -> Vec<String> {
+        let buffer = backend.buffer();
+        rows.map(|y| {
+            let row: String = columns.clone().map(|x| buffer[(x, y)].symbol()).collect();
+            row.trim_end().to_owned()
+        })
+        .collect()
+    }
+
+    /// Inside the Queue panel while it has the focus.
+    fn large_queue(app: &App) -> Vec<String> {
+        rows(&render(app, SIZE), 1..79, 9..22)
+    }
+
+    /// Inside the Queue panel while another panel has the focus.
+    fn small_queue(app: &App) -> Vec<String> {
+        rows(&render(app, SIZE), 1..79, 17..22)
+    }
+
+    /// Starts the highlighted video from the File panel, which focuses the queue.
+    fn start_job(app: &mut App) -> JobId {
+        press(app, KeyCode::Enter);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match app.handle_terminal_event(&enter) {
+            Some(worker::Command::Compress { id, .. }) => id,
+            command => panic!("no job was started: {command:?}"),
+        }
+    }
+
+    /// An app compressing `name`, which is the only file of its folder.
+    fn compressing(name: &str) -> (App, JobId) {
+        let mut app = showing(&[name]);
+        press(&mut app, KeyCode::Down);
+        let id = start_job(&mut app);
+        (app, id)
+    }
+
+    fn update(app: &mut App, id: JobId, status: JobStatus) {
+        app.handle_worker_event(worker::Event::JobUpdated(id, status));
+    }
+
+    fn finish(app: &mut App, id: JobId, outcome: Outcome) {
+        app.handle_worker_event(worker::Event::JobFinished(id, outcome));
+    }
+
+    fn compressed(output: &str) -> Outcome {
+        Outcome::Compressed(Compressed {
+            output: folder().join(output),
+            source_size: 85_000_000,
+            output_size: 31_000_000,
+        })
+    }
+
+    fn failed(reasons: &[&str]) -> Outcome {
+        Outcome::Failed(reasons.iter().map(|&reason| reason.to_owned()).collect())
+    }
+
+    /// A job that is 52% done, as in the wireframe.
+    fn halfway() -> JobStatus {
+        JobStatus {
+            output: Some(folder().join("liburan_4k_converted.mp4")),
+            duration: Some(Duration::from_secs(730)),
+            warning: Some("Dibuang: 1 trek audio, 1 subtitle".into()),
+            progress: Progress {
+                out_time: Some(Duration::from_secs(381)),
+                out_size: Some(61_000_000),
+                speed: Some(2.4),
+            },
+        }
+    }
+
+    const PRESET: &str = " Fast 1080p · CRF 22 · AAC 160k";
+
+    #[test]
+    fn a_focused_queue_shows_only_the_main_settings() {
+        let mut app = app(SIZE);
+        press(&mut app, KeyCode::BackTab);
+        let backend = render(&app, SIZE);
+        assert_eq!(
+            rows(&backend, 41..79, 2..7),
+            [
+                " Preset        Fast 1080p",
+                " Format        MP4",
+                " Codec         H.264",
+                " Kualitas      CRF 22  ━━━━●──────",
+                " Kecepatan     veryfast",
+            ]
+        );
+        assert!(lines(&backend)[7].ends_with('╯'));
+    }
+
+    #[test]
+    fn the_slider_colors_only_the_filled_part() {
+        let backend = render(&app(SIZE), SIZE);
+        let buffer = backend.buffer();
+        // `━━━━●──────` starts 8 cells into the value.
+        assert_eq!(buffer[(64, 6)].symbol(), "━");
+        assert_eq!(buffer[(68, 6)].symbol(), "●");
+        assert_eq!(buffer[(68, 6)].fg, Color::Cyan);
+        assert_eq!(buffer[(69, 6)].symbol(), "─");
+        assert_eq!(buffer[(69, 6)].fg, Color::Reset);
+        assert!(buffer[(69, 6)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn the_start_line_says_what_enter_would_do() {
+        let mut app = showing(&["a.gif", "b.mp4", "c.mp4"]);
+        let start = |app: &App| settings_panel(app)[12].clone();
+        press(&mut app, KeyCode::Up);
+        // `../` is highlighted.
+        assert_eq!(start(&app), " Sorot atau tandai satu video dulu.");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(start(&app), " Gambar belum bisa diproses.");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(start(&app), " Enter  Mulai 1 video");
+        let backend = render(&app, SIZE);
+        let buffer = backend.buffer();
+        assert_eq!(buffer[(42, 14)].fg, Color::Cyan);
+        assert!(buffer[(42, 14)].modifier.contains(Modifier::BOLD));
+        assert!(buffer[(49, 14)].modifier.contains(Modifier::BOLD));
+
+        for code in [KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' ')] {
+            press(&mut app, code);
+        }
+        assert_eq!(start(&app), " Baru bisa satu video sekali jalan.");
+        assert!(
+            render(&app, SIZE).buffer()[(42, 14)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+    }
+
+    #[test]
+    fn the_start_line_waits_for_the_running_job() {
+        let (mut app, _) = compressing("a.mp4");
+        press_tab(&mut app);
+        assert_eq!(settings_panel(&app)[12], " Masih ada video yang diproses.");
+    }
+
+    #[test]
+    fn the_settings_border_counts_the_selection() {
+        let border = |app: &App| {
+            let backend = render(app, SIZE);
+            rows(&backend, 40..80, 1..2).remove(0)
+        };
+        let filled = |end: &str| {
+            let start = "╭ Pengaturan ";
+            let gap = 40 - start.chars().count() - end.chars().count();
+            format!("{start}{}{end}", "─".repeat(gap))
+        };
+        let mut app = showing(&["a.gif", "b.mp4"]);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(border(&app), filled("╮"));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(border(&app), filled(" 1 gambar ─╮"));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(border(&app), filled(" 1 video, 1 gambar ─╮"));
+    }
+
+    #[test]
+    fn a_focused_queue_grows_and_the_file_panel_keeps_its_selection() {
+        let mut app = app(SIZE);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::BackTab);
+
+        let screen = screen(&app);
+        assert!(screen[7].starts_with('╰'), "{}", screen[7]);
+        assert!(screen[8].starts_with("┏ Antrean ━"), "{}", screen[8]);
+        assert!(screen[22].starts_with('┗'), "{}", screen[22]);
+        assert_eq!(
+            rows(&render(&app, SIZE), 1..39, 2..7),
+            [
+                "  [ ] demo_produk.mp4",
+                "  [ ] foto_tim.jpg",
+                " ▸[x] liburan_4k.mkv",
+                "  [ ] logo_brand.png",
+                "  [ ] rekaman_lama.avi",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_running_job_shows_its_progress_and_details() {
+        let (mut app, id) = compressing("liburan_4k.mkv");
+        update(&mut app, id, halfway());
+
+        let queue = large_queue(&app);
+        assert_eq!(
+            queue[0],
+            " ▸● liburan_4k.mkv     MP4   ━━━━━━━━━━──────────  52%  2,4×  sisa 02:25"
+        );
+        assert!(queue[1..9].iter().all(String::is_empty), "{queue:?}");
+        assert_eq!(queue[9], format!(" {}", "─".repeat(76)));
+        assert_eq!(queue[10], " liburan_4k.mkv → liburan_4k_converted.mp4");
+        assert_eq!(
+            queue[11],
+            format!("{PRESET} · 06:21 dari 12:10 · 61 MB ditulis")
+        );
+        assert_eq!(queue[12], " ! Dibuang: 1 trek audio, 1 subtitle");
+
+        let backend = render(&app, SIZE);
+        let buffer = backend.buffer();
+        assert_eq!(buffer[(3, 9)].symbol(), "●");
+        // The highlighted row loses its colors.
+        assert!(buffer[(30, 9)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buffer[(2, 21)].fg, Color::Yellow);
+    }
+
+    #[test]
+    fn an_unfocused_row_keeps_its_colors() {
+        let (mut app, id) = compressing("liburan_4k.mkv");
+        update(&mut app, id, halfway());
+        press_tab(&mut app);
+
+        let backend = render(&app, SIZE);
+        let buffer = backend.buffer();
+        assert_eq!(buffer[(3, 17)].fg, Color::Cyan);
+        assert_eq!(buffer[(30, 17)].fg, Color::Cyan);
+        assert_eq!(buffer[(40, 17)].fg, Color::Reset);
+        assert!(buffer[(40, 17)].modifier.contains(Modifier::DIM));
+        assert!(buffer[(5, 17)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(5, 17)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_job_is_preparing_until_output_and_position_are_known() {
+        let (mut app, id) = compressing("a.mp4");
+        let preparing = " ▸● a.mp4              MP4   menyiapkan";
+        assert_eq!(large_queue(&app)[0], preparing);
+        assert_eq!(large_queue(&app)[10..], [" a.mp4", PRESET, ""]);
+
+        let mut status = halfway();
+        status.output = None;
+        update(&mut app, id, status);
+        assert_eq!(large_queue(&app)[0], preparing);
+
+        let mut status = halfway();
+        status.progress = Progress::default();
+        update(&mut app, id, status);
+        assert_eq!(large_queue(&app)[0], preparing);
+        assert_eq!(large_queue(&app)[11], PRESET);
+    }
+
+    #[test]
+    fn an_unknown_duration_shows_how_much_was_processed() {
+        let (mut app, id) = compressing("a.mp4");
+        let mut status = halfway();
+        status.duration = None;
+        status.progress = Progress {
+            out_time: Some(Duration::from_secs(52)),
+            out_size: Some(12_000_000),
+            speed: Some(2.0),
+        };
+        update(&mut app, id, status.clone());
+        assert_eq!(
+            large_queue(&app)[0],
+            " ▸● a.mp4              MP4   00:52 diproses  12 MB  2,0×"
+        );
+        assert_eq!(
+            large_queue(&app)[11],
+            format!("{PRESET} · 00:52 diproses · 12 MB ditulis")
+        );
+
+        status.progress.out_size = None;
+        status.progress.speed = None;
+        update(&mut app, id, status);
+        assert_eq!(
+            large_queue(&app)[0],
+            " ▸● a.mp4              MP4   00:52 diproses"
+        );
+    }
+
+    #[test]
+    fn unknown_speed_leaves_out_speed_and_time_left() {
+        let (mut app, id) = compressing("a.mp4");
+        let mut status = halfway();
+        status.progress.speed = None;
+        status.progress.out_time = Some(Duration::from_secs(730));
+        update(&mut app, id, status);
+        assert_eq!(
+            large_queue(&app)[0],
+            format!(" ▸● a.mp4              MP4   {} 100%", "━".repeat(20))
+        );
+    }
+
+    #[test]
+    fn a_job_being_cancelled_says_so() {
+        let (mut app, id) = compressing("a.mp4");
+        update(&mut app, id, halfway());
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(
+            large_queue(&app)[0],
+            " ▸● a.mp4              MP4   membatalkan"
+        );
+        assert_eq!(large_queue(&app)[10], " a.mp4 → liburan_4k_converted.mp4");
+    }
+
+    #[test]
+    fn a_finished_job_shows_both_sizes_and_the_change() {
+        let (mut app, id) = compressing("liburan_4k.mkv");
+        update(&mut app, id, halfway());
+        // Another medtui took the planned name first.
+        finish(&mut app, id, compressed("liburan_4k_converted_1.mp4"));
+
+        let queue = large_queue(&app);
+        assert_eq!(
+            queue[0],
+            " ▸✓ liburan_4k.mkv     MP4     85 MB →   31 MB   −64%"
+        );
+        assert_eq!(
+            queue[10..],
+            [
+                " liburan_4k.mkv → liburan_4k_converted_1.mp4",
+                PRESET,
+                " ! Dibuang: 1 trek audio, 1 subtitle",
+            ]
+        );
+        press_tab(&mut app);
+        assert_eq!(render(&app, SIZE).buffer()[(3, 17)].fg, Color::Green);
+    }
+
+    #[test]
+    fn a_failure_with_one_reason_wraps_it_over_two_rows() {
+        let (mut app, id) = compressing("a.mp4");
+        let reason = "file ini tidak punya trek video, jadi tidak ada yang bisa \
+                      dikompres menjadi berkas video baru";
+        update(&mut app, id, halfway());
+        finish(&mut app, id, failed(&[reason]));
+
+        let queue = large_queue(&app);
+        assert_eq!(
+            queue[0],
+            " ▸✗ a.mp4              MP4   gagal: file ini tidak punya trek video, jadi ti…"
+        );
+        assert_eq!(
+            queue[10..],
+            [
+                " a.mp4",
+                " file ini tidak punya trek video, jadi tidak ada yang bisa dikompres menjadi",
+                " berkas video baru",
+            ]
+        );
+        press_tab(&mut app);
+        assert_eq!(render(&app, SIZE).buffer()[(30, 17)].fg, Color::Red);
+    }
+
+    #[test]
+    fn a_failure_with_several_lines_ends_with_the_last_two() {
+        let (mut app, id) = compressing("a.mp4");
+        let reasons = ["FFmpeg gagal:", "satu", "dua", "", "tiga", ""];
+        finish(&mut app, id, failed(&reasons));
+
+        let queue = large_queue(&app);
+        assert_eq!(queue[0], " ▸✗ a.mp4              MP4   gagal: FFmpeg gagal");
+        assert_eq!(queue[10..], [" a.mp4", " dua", " tiga"]);
+    }
+
+    #[test]
+    fn a_failure_without_a_reason_still_says_it_failed() {
+        let (mut app, id) = compressing("a.mp4");
+        finish(&mut app, id, failed(&[]));
+        assert_eq!(large_queue(&app)[0], " ▸✗ a.mp4              MP4   gagal");
+        assert_eq!(large_queue(&app)[11..], ["", ""]);
+    }
+
+    #[test]
+    fn a_cancelled_job_says_the_temporary_file_is_gone() {
+        let (mut app, id) = compressing("a.mp4");
+        update(&mut app, id, halfway());
+        finish(&mut app, id, Outcome::Cancelled);
+
+        let queue = large_queue(&app);
+        assert_eq!(queue[0], " ▸– a.mp4              MP4   dibatalkan");
+        assert_eq!(
+            queue[10..],
+            [" a.mp4", " Dibatalkan. File sementara sudah dihapus.", ""]
+        );
+    }
+
+    #[test]
+    fn the_queue_border_counts_finished_jobs_and_then_each_result() {
+        let border = |app: &App| screen(app)[8].clone();
+        let filled = |end: &str| {
+            let start = "┏ Antrean ";
+            let gap = 80 - start.chars().count() - end.chars().count();
+            format!("{start}{}{end}", "━".repeat(gap))
+        };
+        let mut app = showing(&["a.mp4"]);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(border(&app), filled("┓"));
+        press_tab(&mut app);
+        press(&mut app, KeyCode::Down);
+
+        let first = start_job(&mut app);
+        assert_eq!(border(&app), filled(" 0 dari 1 selesai ━┓"));
+        finish(&mut app, first, compressed("a_converted.mp4"));
+        assert_eq!(border(&app), filled(" 1 berhasil ━┓"));
+
+        press_tab(&mut app);
+        let second = start_job(&mut app);
+        assert_eq!(border(&app), filled(" 1 dari 2 selesai ━┓"));
+        finish(&mut app, second, failed(&["rusak"]));
+        press_tab(&mut app);
+        let third = start_job(&mut app);
+        finish(&mut app, third, Outcome::Cancelled);
+        assert_eq!(
+            border(&app),
+            filled(" 1 berhasil  1 gagal  1 dibatalkan ━┓")
+        );
+
+        let backend = render(&app, SIZE);
+        let buffer = backend.buffer();
+        let column = |label: &str| {
+            let border = border(&app);
+            let start = border.find(label).expect("shown");
+            border[..start].chars().count() as u16
+        };
+        assert_eq!(buffer[(column("1 berhasil"), 8)].fg, Color::Green);
+        assert_eq!(buffer[(column("1 gagal"), 8)].fg, Color::Red);
+    }
+
+    /// An app with one failed job for each of `count` files.
+    fn with_jobs(count: usize) -> App {
+        let names: Vec<_> = (1..=count).map(|n| format!("f{n:02}.mp4")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut app = showing(&names);
+        for index in 0..count {
+            // The first file is highlighted from the start.
+            if index > 0 {
+                press(&mut app, KeyCode::Down);
+            }
+            let id = start_job(&mut app);
+            finish(&mut app, id, Outcome::Cancelled);
+            press_tab(&mut app);
+        }
+        app
+    }
+
+    #[test]
+    fn a_small_queue_shows_the_highlighted_job() {
+        let mut app = with_jobs(3);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Up);
+        press_tab(&mut app);
+
+        assert_eq!(
+            small_queue(&app),
+            [
+                " ▸– f02.mp4            MP4   dibatalkan".to_owned(),
+                format!(" {}", "─".repeat(76)),
+                " f02.mp4".to_owned(),
+                " Dibatalkan. File sementara sudah dihapus.".to_owned(),
+                String::new(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_queue_scrolls_to_keep_the_highlight_visible() {
+        let mut app = with_jobs(12);
+        press(&mut app, KeyCode::BackTab);
+        let names = |app: &App| {
+            let queue = large_queue(app);
+            let name = |row: &String| row.chars().skip(1).take(10).collect::<String>();
+            (name(&queue[0]), name(&queue[8]))
+        };
+        let expected = |first: &str, last: &str| (first.to_owned(), last.to_owned());
+
+        assert_eq!(names(&app), expected(" – f04.mp4", "▸– f12.mp4"));
+        for _ in 0..20 {
+            press(&mut app, KeyCode::Up);
+        }
+        assert_eq!(names(&app), expected("▸– f01.mp4", " – f09.mp4"));
+    }
+
+    #[test]
+    fn the_cancel_key_is_listed_while_a_job_is_active() {
+        let (mut app, id) = compressing("a.mp4");
+        assert_eq!(
+            screen(&app)[23].trim_end(),
+            " ↑ ↓ job  c batal  L log  Tab panel  ? bantuan  q keluar"
+        );
+        finish(&mut app, id, Outcome::Cancelled);
+        assert_eq!(
+            screen(&app)[23].trim_end(),
+            " ↑ ↓ job  L log  Tab panel  ? bantuan  q keluar"
+        );
+    }
+
+    /// The expected lines of the dialog, given what is inside its borders.
+    fn dialog(content: [&str; 9]) -> Vec<String> {
+        let mut lines = vec![format!("┏ Keluar sekarang? {}┓", "━".repeat(38))];
+        lines.extend(content.map(|row| format!("┃{row:<56}┃")));
+        lines.push(format!("┗{}┛", "━".repeat(56)));
+        lines
+    }
+
+    #[test]
+    fn quitting_with_a_running_job_asks_first() {
+        let (mut app, id) = compressing("a.mp4");
+        update(&mut app, id, halfway());
+        press(&mut app, KeyCode::Char('q'));
+
+        let backend = render(&app, SIZE);
+        assert_eq!(
+            rows(&backend, 11..69, 7..18),
+            dialog([
+                "",
+                "  1 video sedang diproses.",
+                "  Proses dibatalkan dan file sementaranya dihapus.",
+                "",
+                "",
+                "",
+                "",
+                "  n  Lanjutkan proses      y  Batalkan, lalu keluar",
+                "",
+            ])
+        );
+        let buffer = backend.buffer();
+        assert_eq!(buffer[(11, 7)].fg, Color::Cyan);
+        assert_eq!(buffer[(14, 15)].fg, Color::Cyan);
+        assert_eq!(buffer[(39, 15)].fg, Color::Red);
+        assert_eq!(buffer[(42, 15)].fg, Color::Red);
+        for (x, y) in [(13, 7), (14, 9), (17, 15), (39, 15)] {
+            assert!(!buffer[(x, y)].modifier.contains(Modifier::DIM), "{x},{y}");
+        }
+        // Everything behind the dialog is dimmed.
+        for (x, y) in [(1, 0), (0, 1), (2, 9), (10, 7), (69, 17), (1, 23)] {
+            assert!(buffer[(x, y)].modifier.contains(Modifier::DIM), "{x},{y}");
+        }
+        // The footer still shows the keys of the panel behind.
+        assert!(lines(&backend)[23].starts_with(" ↑ ↓ job  c batal"));
+
+        press(&mut app, KeyCode::Char('n'));
+        assert!(!screen(&app).join("\n").contains("Keluar sekarang?"));
+    }
+
+    #[test]
+    fn the_dialog_says_that_finished_results_are_kept() {
+        let (mut app, id) = compressing("a.mp4");
+        finish(&mut app, id, compressed("a_converted.mp4"));
+        press_tab(&mut app);
+        start_job(&mut app);
+        press(&mut app, KeyCode::Char('q'));
+
+        let backend = render(&app, SIZE);
+        assert_eq!(
+            rows(&backend, 11..69, 12..13),
+            ["┃  1 hasil yang sudah selesai tetap disimpan.            ┃"]
+        );
+        assert!(backend.buffer()[(14, 12)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn a_wide_character_beside_the_dialog_does_not_hide_its_border() {
+        let names: Vec<_> = (0..12)
+            .map(|n| format!("{}{}.mp4", "a".repeat(n % 2), "日".repeat(12)))
+            .collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut app = showing(&names);
+        press(&mut app, KeyCode::Down);
+        start_job(&mut app);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Char('q'));
+
+        let backend = render(&app, SIZE);
+        let buffer = backend.buffer();
+        for y in 7..18 {
+            assert!(text::width(buffer[(10, y)].symbol()) <= 1, "row {y}");
+        }
+    }
+
+    #[test]
+    fn a_small_terminal_asks_in_fewer_words() {
+        let (mut app, _) = compressing("a.mp4");
+        press(&mut app, KeyCode::Char('q'));
+        for size in [Size::new(60, 12), Size::new(60, 4)] {
+            app.set_viewport(size);
+            let screen = lines(&render(&app, size));
+            let shown: Vec<_> = screen
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    "Keluar sekarang?",
+                    "1 video sedang diproses.",
+                    "n lanjutkan  y batalkan, lalu keluar",
+                ]
+            );
+        }
+        for height in 1..4 {
+            let size = Size::new(60, height);
+            app.set_viewport(size);
+            let screen = lines(&render(&app, size)).join("\n");
+            assert!(screen.contains("y batalkan, lalu keluar"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn awkward_names_stay_inside_the_queue() {
+        let long = "sebuah_nama_file_yang_sangat_panjang_sekali_dan_tidak_habis_habisnya.mp4";
+        let cjk = "日本語の動画日本語の動画日本語の動画日本語の動画日本語の動画日本語の動画.mp4";
+        let control = "a\x1b[31mb\nc\u{202e}d.mp4";
+        for name in [long, cjk, control] {
+            let (mut app, id) = compressing(name);
+            let mut status = halfway();
+            status.output = Some(folder().join(format!("x_{name}")));
+            status.warning = Some("peringatan ".repeat(20));
+            update(&mut app, id, status);
+
+            let check = |app: &App| {
+                let backend = render(app, SIZE);
+                let buffer = backend.buffer();
+                for y in 9..22 {
+                    assert_eq!(buffer[(0, y)].symbol(), "┃", "row {y}");
+                    assert_eq!(buffer[(79, y)].symbol(), "┃", "row {y}");
+                    assert_eq!(buffer[(78, y)].symbol(), " ", "row {y}");
+                }
+                assert_eq!(buffer[(23, 9)].symbol(), " ");
+                assert_eq!(buffer[(24, 9)].symbol(), "M");
+            };
+            check(&app);
+            let names = &large_queue(&app)[10];
+            assert!(names.contains(" → "), "{names}");
+            assert!(!names.chars().any(char::is_control), "{names}");
+            assert!(!names.contains('\u{202e}'), "{names}");
+
+            finish(&mut app, id, failed(&[&"panjang".repeat(40)]));
+            check(&app);
+        }
+    }
+
+    #[test]
+    fn tiny_terminals_with_jobs_and_the_dialog_do_not_panic() {
+        let (mut app, id) = compressing("a.mp4");
+        update(&mut app, id, halfway());
+        press(&mut app, KeyCode::Char('q'));
+        for size in [Size::new(1, 1), Size::new(3, 2), Size::new(0, 0)] {
+            // Also before the app hears about the new size.
+            render(&app, size);
+            app.set_viewport(size);
+            render(&app, size);
+            app.set_viewport(SIZE);
         }
     }
 }

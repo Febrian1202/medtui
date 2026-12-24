@@ -5,13 +5,13 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.10 |
+| **Versi Dokumen** | 1.11 |
 | **Tanggal** | 24 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
 | **Status** | Draft / Blueprint Pengembangan |
 
-Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dan dari versi 1.9 di Lampiran I. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
+Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dari versi 1.9 di Lampiran I, dan dari versi 1.10 di Lampiran J. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
 
 ## 1. Ringkasan Eksekutif & Tujuan Produk
 
@@ -337,7 +337,7 @@ UI menampilkan persentase, kecepatan (misalnya `2.4x`), ETA, dan ringkasan ukura
 
 **`PR_SET_PDEATHSIG` terikat ke thread, bukan proses.** FFmpeg ikut mati saat thread yang menjalankannya berhenti. Karena itu, FFmpeg harus dijalankan dari thread yang hidup selama aplikasi berjalan, bukan dari `spawn_blocking`.
 
-**Menulis ke terminal bisa tertahan tanpa batas waktu,** misalnya setelah `Ctrl+S`, atau di Console Host Windows selama teks diseleksi. Thread yang menghentikan FFmpeg tidak boleh ikut menulis ke terminal. Kalau ikut, FFmpeg tetap berjalan dan `.part` tertinggal, karena Windows mematikan aplikasi sekitar 5 detik setelah jendelanya ditutup.
+**Menulis ke terminal bisa tertahan tanpa batas waktu,** misalnya setelah `Ctrl+S`, atau di Console Host Windows selama teks diseleksi. Thread yang menghentikan FFmpeg tidak boleh ikut menulis ke terminal. Kalau ikut, FFmpeg tetap berjalan dan `.part` tertinggal, karena Windows mematikan aplikasi sekitar 5 detik setelah jendelanya ditutup. Karena itu, di TUI permintaan berhenti diterima oleh worker, bukan thread UI. Jika satu detik setelah pembersihan UI masih tertahan, medtui keluar tanpa mengembalikan tampilan terminal.
 
 **Deteksi macet memakai dua sinyal.** Baris progress saja tidak cukup: FFmpeg tetap mengirimnya saat input macet, dan berhenti mengirimnya saat `+faststart` menulis ulang file di akhir. Selama tahap akhir itu, UI menampilkan status "Menyelesaikan file". Perubahan `.part` dilihat dari ukuran dan waktu modifikasinya. Di Windows, keduanya mungkin terlambat diperbarui selama file masih terbuka, jadi perlu diuji di Fase 1.
 
@@ -463,6 +463,8 @@ Rancangan lengkap ada di [`docs/wireframe.figcraft`](docs/wireframe.figcraft). F
 * **Panel File:** dua baris terbawah menampilkan detail file yang disorot. Filter gambar mengganti kolom durasi dengan dimensi.
 * **Panel Pengaturan:** tanda `‹ ›` hanya muncul di opsi yang disorot. Nilai angka, seperti CRF dan lebar gambar, juga bisa diketik langsung. Peringatan tampil di atas baris "Mulai".
 * **Seleksi campuran:** jika video dan gambar ditandai bersamaan, baris "Atur" muncul paling atas untuk berpindah antara opsi Video dan Gambar dengan `←` / `→`. Tanda `!` di samping sebuah jenis berarti ada peringatan di sana. Satu `Enter` menjalankan semuanya.
+* **Tanda file:** hilang setelah file selesai diproses. File yang gagal atau dibatalkan tetap tertandai supaya bisa dicoba lagi.
+* **Dialog keluar:** hanya menerima `n`, `Esc`, dan `y`. Jika job selesai lebih dulu, dialog menutup sendiri.
 * **Panel Antrean:** membesar saat aktif, sementara File dan Pengaturan mengecil tanpa kehilangan pilihan atau posisi. Detail job yang disorot selalu tampil di bagian bawah panel.
 * **Status job:** selalu memakai simbol dan kata, bukan warna saja.
 * **Baris tombol:** isinya mengikuti panel yang aktif. Tombol batal disembunyikan jika tidak ada job aktif.
@@ -691,3 +693,10 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | Bagian | Perubahan |
 | --- | --- |
 | 2.5.4 | Thread yang menghentikan FFmpeg tidak boleh menulis ke terminal |
+
+## Lampiran J. Perubahan dari Versi 1.10
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.5.4 | Di TUI, permintaan berhenti diterima worker, dan UI yang tertahan tidak menahan proses keluar |
+| 4.1 | Menambah aturan tanda file setelah proses selesai dan tombol di dialog keluar |

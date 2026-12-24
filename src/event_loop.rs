@@ -11,27 +11,29 @@ use tokio_stream::{Stream, StreamExt};
 use crate::{
     app::App,
     start::Start,
-    stop::StopReason,
     ui,
     worker::{Command, Worker},
 };
 
-/// Runs until the user quits, or until `stop` resolves, which is then returned.
+/// Runs until the user quits.
 ///
 /// Only draws and moves messages, never does I/O beyond the terminal itself.
+///
+/// # Errors
+///
+/// Fails if the terminal stops working or if the worker ends. Both also happen
+/// when medtui is asked to stop, which only the worker knows.
 pub(crate) async fn run<B>(
     terminal: &mut Terminal<B>,
     input: impl Stream<Item = io::Result<Event>>,
     worker: &mut Worker,
-    stop: impl Future<Output = StopReason>,
     start: Start,
-) -> anyhow::Result<Option<StopReason>>
+) -> anyhow::Result<()>
 where
     B: Backend,
     B::Error: Error + Send + Sync + 'static,
 {
     let mut input = pin!(input);
-    let mut stop = pin!(stop);
     let mut app = App::new(terminal.size()?, start);
     send(&worker.commands, app.open_start_folder())?;
 
@@ -42,9 +44,6 @@ where
         })?;
 
         tokio::select! {
-            // A closing terminal also breaks the input, so look for the cause first.
-            biased;
-            reason = &mut stop => return Ok(Some(reason)),
             event = input.next() => match event {
                 Some(event) => {
                     let event = event.context("gagal membaca input")?;
@@ -58,10 +57,11 @@ where
             },
         }
     }
-    Ok(None)
+    Ok(())
 }
 
-/// Never blocks. The app has one request pending at most, so there is room.
+/// Never blocks. The app has one request of each kind pending at most, so there
+/// is room.
 fn send(commands: &mpsc::Sender<Command>, command: Option<Command>) -> anyhow::Result<()> {
     if let Some(command) = command {
         commands
@@ -96,8 +96,9 @@ mod tests {
         }
     }
 
-    fn never() -> impl Future<Output = StopReason> {
-        std::future::pending()
+    /// A worker that nobody asks to stop.
+    fn worker() -> Worker {
+        Worker::spawn_with(|| Ok(std::future::pending())).expect("worker thread starts")
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -110,7 +111,7 @@ mod tests {
     #[test]
     fn redraws_after_input_and_stops_on_quit() {
         let mut terminal = terminal();
-        let mut worker = Worker::spawn().expect("worker thread starts");
+        let mut worker = worker();
         let input = tokio_stream::iter([key(KeyCode::Tab), key(KeyCode::Char('q'))]);
 
         // Input stays open after `q`, so only the quit key can end the loop.
@@ -118,42 +119,22 @@ mod tests {
             &mut terminal,
             input.chain(pending()),
             &mut worker,
-            never(),
             start(),
         ));
 
-        assert_eq!(result.expect("loop ends normally"), None);
+        result.expect("loop ends normally");
         let screen = terminal.backend().to_string();
         assert!(screen.contains("┏ Pengaturan"), "{screen}");
         worker.stop();
     }
 
     #[test]
-    fn stop_request_wins_over_the_input_it_breaks() {
-        let mut worker = Worker::spawn().expect("worker thread starts");
-        let stop = std::future::ready(StopReason::Hangup);
-
-        let result = block_on(run(
-            &mut terminal(),
-            tokio_stream::empty(),
-            &mut worker,
-            stop,
-            start(),
-        ));
-
-        let reason = result.expect("stopping is not an error");
-        assert_eq!(reason, Some(StopReason::Hangup));
-        worker.stop();
-    }
-
-    #[test]
     fn closed_input_ends_the_loop_with_an_error() {
-        let mut worker = Worker::spawn().expect("worker thread starts");
+        let mut worker = worker();
         let result = block_on(run(
             &mut terminal(),
             tokio_stream::empty(),
             &mut worker,
-            never(),
             start(),
         ));
         let error = result.expect_err("nobody can quit without input");
@@ -163,18 +144,12 @@ mod tests {
 
     #[test]
     fn dead_worker_ends_the_loop_with_an_error() {
-        let mut worker = Worker::spawn().expect("worker thread starts");
+        let mut worker = worker();
         let (closed, events) = mpsc::channel::<worker::Event>(1);
         drop(closed);
         worker.events = events;
 
-        let result = block_on(run(
-            &mut terminal(),
-            pending(),
-            &mut worker,
-            never(),
-            start(),
-        ));
+        let result = block_on(run(&mut terminal(), pending(), &mut worker, start()));
 
         let error = result.expect_err("the UI is useless without its worker");
         assert!(error.to_string().contains("worker"), "{error}");

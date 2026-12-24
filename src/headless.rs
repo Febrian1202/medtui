@@ -4,7 +4,6 @@
 //! through [`Messages`], so that a terminal can't keep FFmpeg from being stopped.
 
 use std::{
-    env, fs,
     io::{self, IsTerminal, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
@@ -20,14 +19,7 @@ use crate::{
     media::MediaKind,
     messages::Messages,
     stop::{StopReason, StopRequests},
-    video::{
-        self,
-        encode::encode,
-        output::{PartFile, remove_stale_parts},
-        probe::{Metadata, probe},
-        progress::Progress,
-        tools::Tools,
-    },
+    video::{self, job::Job, progress::Progress},
 };
 
 /// How long the last message may take once medtui was asked to stop. Windows
@@ -90,74 +82,46 @@ async fn convert(
         !is_image(file),
         "ini file gambar, sedangkan --preset hanya untuk video"
     );
-    let source = fs::metadata(file).context("file tidak bisa dibuka")?;
-    ensure!(source.is_file(), "ini bukan file");
-
-    let tools = Tools::find(&env::var_os("PATH").unwrap_or_default())?;
-    let metadata = tokio::select! {
+    let job = tokio::select! {
         biased;
         reason = stop.recv() => return Ok(ControlFlow::Break(reason)),
-        metadata = probe(&tools, file) => metadata?,
+        job = Job::prepare(file, output_dir) => job?,
     };
-    ensure!(metadata.has_video(), "file ini tidak punya trek video");
-    if let Some(warning) = dropped_tracks(&metadata) {
+    if let Some(warning) = job.dropped_tracks() {
         messages.offer(format!("! {warning}\n"));
     }
 
-    let folder = output_dir.or(file.parent()).unwrap_or(Path::new(""));
-    remove_stale_parts(folder);
-    let part = PartFile::new(file, folder, video::EXTENSION);
-    let mut reporter = Reporter::new(messages, metadata.duration);
-    let encoded = encode(
-        &tools,
-        file,
-        part.path(),
-        &video::FAST_1080P,
-        |progress| reporter.show(&progress),
-        stop.recv(),
-    )
-    .await;
-    match encoded {
-        Ok(ControlFlow::Continue(())) => messages.send(reporter.clear_line().into()),
+    let mut reporter = Reporter::new(messages, job.duration());
+    let compressed = job
+        .run(
+            &video::FAST_1080P,
+            |progress| reporter.show(&progress),
+            stop.recv(),
+        )
+        .await;
+    let clear_line: String = reporter.clear_line().into();
+    let result = match compressed {
+        Ok(ControlFlow::Continue(result)) => result,
         Ok(ControlFlow::Break(reason)) => {
-            messages.offer(reporter.clear_line().into());
+            messages.offer(clear_line);
             return Ok(ControlFlow::Break(reason));
         }
         Err(error) => {
-            messages.offer(reporter.clear_line().into());
+            messages.offer(clear_line);
             return Err(error);
         }
-    }
-
-    let size = fs::metadata(part.path())
-        .context("FFmpeg tidak menghasilkan file")?
-        .len();
-    let output = part.commit().context("hasil tidak bisa disimpan")?;
+    };
     messages.send(format!(
-        "Selesai: {} → {} ({})\n",
-        format::size(source.len()),
-        format::size(size),
-        format::change(source.len(), size)
+        "{clear_line}Selesai: {} → {} ({})\n",
+        format::size(result.source_size),
+        format::size(result.output_size),
+        format::change(result.source_size, result.output_size)
     ));
-    Ok(ControlFlow::Continue(output))
+    Ok(ControlFlow::Continue(result.output))
 }
 
 fn is_image(file: &Path) -> bool {
     MediaKind::from_path(file) == Some(MediaKind::Image)
-}
-
-/// Only the first audio track is kept, and subtitles aren't supported yet.
-fn dropped_tracks(metadata: &Metadata) -> Option<String> {
-    let audio = metadata.audio_tracks().saturating_sub(1);
-    let dropped: Vec<_> = [
-        (audio, "trek audio"),
-        (metadata.subtitle_tracks(), "subtitle"),
-    ]
-    .iter()
-    .filter(|(count, _)| *count > 0)
-    .map(|(count, kind)| format!("{count} {kind}"))
-    .collect();
-    (!dropped.is_empty()).then(|| format!("Dibuang: {}", dropped.join(", ")))
 }
 
 /// Prints progress to stderr. A terminal gets one updating line. Logs get a line

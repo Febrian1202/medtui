@@ -4,13 +4,13 @@
 
 Aplikasi terminal untuk mengompres video dan mengonversi gambar di komputer sendiri, tanpa mengunggah file ke mana pun. Ditulis dengan Rust untuk Windows, macOS, dan Linux. Video diproses oleh FFmpeg.
 
-> **Masih dikembangkan.** Saat ini medtui baru bisa mengompres satu video lewat baris perintah. Di TUI, file sudah bisa dijelajahi dan ditandai, tetapi belum bisa diproses.
+> **Masih dikembangkan.** Saat ini medtui bisa mengompres satu video dalam satu waktu, lewat TUI atau baris perintah. Pengaturannya belum bisa diubah.
 
 | Fitur | Status |
 | --- | --- |
 | Kompres satu video dari baris perintah | Bisa dipakai |
 | Jelajahi dan tandai file di TUI | Bisa dipakai |
-| Kompres dari TUI | Direncanakan |
+| Kompres satu video dari TUI | Bisa dipakai |
 | Antrean banyak video | Direncanakan |
 | Konversi gambar | Direncanakan |
 
@@ -36,6 +36,24 @@ Untuk sistem lain, lihat [halaman unduhan FFmpeg](https://ffmpeg.org/download.ht
 
 ## Kompres video
 
+### Di TUI
+
+```sh
+medtui "liburan 4k.mp4"
+```
+
+Tekan `Enter` untuk mulai. Tanpa nama file, medtui membuka folder saat ini: pilih video dengan panah, lalu tekan `Enter` dua kali.
+
+| Tombol | Aksi |
+| --- | --- |
+| `Space` | Tandai file |
+| `f` | Tampilkan semua, gambar, atau video saja |
+| `Tab` | Pindah panel |
+| `c` | Batalkan proses |
+| `q` | Keluar, dengan konfirmasi jika masih ada proses |
+
+### Dari baris perintah
+
 ```sh
 medtui --preset fast-1080p "liburan 4k.mp4"
 ```
@@ -50,7 +68,7 @@ Preset `fast-1080p` menghasilkan MP4 dengan video H.264 dan audio AAC. Sisi pend
 
 - Hasil disimpan di folder file asal. Untuk folder lain, tambahkan `--output-dir <folder>`.
 - File asal tidak pernah diubah, dan file yang sudah ada tidak ditimpa. Kalau namanya sudah dipakai, hasilnya diberi nomor.
-- `Ctrl+C` menghentikan proses tanpa meninggalkan file setengah jadi. Kalau medtui dimatikan paksa, sisa file `.part` dihapus saat medtui dipakai lagi untuk folder itu.
+- `Ctrl+C` di mode ini menghentikan proses tanpa meninggalkan file setengah jadi. Kalau medtui dimatikan paksa, sisa file `.part` dihapus saat medtui dipakai lagi untuk folder itu.
 - Untuk nama file yang diawali `-`, tulis `--` sebelum nama itu.
 
 ### Dalam skrip
@@ -68,7 +86,7 @@ Preset `fast-1080p` menghasilkan MP4 dengan video H.264 dan audio AAC. Sisi pend
 
 ### Batasan saat ini
 
-- Hanya satu video per perintah.
+- Hanya satu video dalam satu waktu.
 - Hanya trek audio pertama yang dibawa, dan subtitle dibuang. medtui memberi peringatan jika ada yang dibuang.
 
 ## Privasi

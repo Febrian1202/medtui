@@ -98,7 +98,8 @@ impl PartFile {
         }
     }
 
-    fn output(&self) -> PathBuf {
+    /// The final name, as far as is known before [`Self::commit`].
+    pub(crate) fn output(&self) -> PathBuf {
         let mut name = self.stem.clone();
         name.push("_converted");
         if self.number > 0 {

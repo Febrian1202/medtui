@@ -1,16 +1,19 @@
 //! Video compression with FFmpeg running as a separate process.
 
 mod args;
-pub(crate) mod encode;
+mod encode;
+pub(crate) mod job;
 mod log;
 pub(crate) mod output;
-pub(crate) mod probe;
+mod probe;
 pub(crate) mod progress;
-pub(crate) mod tools;
+mod tools;
 
 /// The adjustable part of an H.264 + AAC encode into MP4.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VideoSettings {
+    /// The preset's name, for display.
+    pub(crate) name: &'static str,
     pub(crate) crf: u8,
     /// The encoder's speed preset, such as `veryfast`.
     pub(crate) speed: &'static str,
@@ -23,6 +26,7 @@ pub(crate) struct VideoSettings {
 pub(crate) const EXTENSION: &str = "mp4";
 
 pub(crate) const FAST_1080P: VideoSettings = VideoSettings {
+    name: "Fast 1080p",
     crf: 22,
     speed: "veryfast",
     max_short_side: 1080,

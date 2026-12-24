@@ -15,12 +15,16 @@ pub(crate) enum StopReason {
 
 impl StopReason {
     /// 128 plus the number of the Unix signal, as shells do.
-    pub(crate) fn exit_code(self) -> ExitCode {
-        ExitCode::from(match self {
+    pub(crate) fn code(self) -> u8 {
+        match self {
             Self::Interrupt => 130,
             Self::Hangup => 129,
             Self::Terminate => 143,
-        })
+        }
+    }
+
+    pub(crate) fn exit_code(self) -> ExitCode {
+        ExitCode::from(self.code())
     }
 }
 

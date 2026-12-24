@@ -121,6 +121,15 @@ impl Browser {
         self.marked.len()
     }
 
+    /// The marked files of every folder, in no particular order.
+    pub(crate) fn marked(&self) -> impl Iterator<Item = &Path> {
+        self.marked.iter().map(PathBuf::as_path)
+    }
+
+    pub(crate) fn unmark(&mut self, file: &Path) {
+        self.marked.remove(file);
+    }
+
     /// Whether this file of the current folder is marked.
     pub(crate) fn is_marked(&self, entry: &Entry) -> bool {
         self.marked.contains(&self.folder.join(&entry.name))
@@ -258,7 +267,7 @@ impl Browser {
         Some(self.parent_rows() + index)
     }
 
-    fn highlighted_file(&self) -> Option<PathBuf> {
+    pub(crate) fn highlighted_file(&self) -> Option<PathBuf> {
         match self.row(self.highlighted)? {
             Row::Parent => None,
             Row::Entry(entry) => match entry.kind {

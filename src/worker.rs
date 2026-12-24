@@ -1,31 +1,61 @@
 //! Background thread that performs all I/O on behalf of the UI.
+//!
+//! It also receives the requests to stop medtui. The UI thread can't: a terminal
+//! may hold back output for as long as it likes, and drawing blocks until then.
 
 use std::{
     env,
     ffi::OsString,
     fs, io,
+    ops::ControlFlow,
+    panic,
     path::{Path, PathBuf},
-    thread::{self, JoinHandle},
+    pin::pin,
+    sync::mpsc as sync_mpsc,
+    thread,
+    time::Duration,
 };
 
-use tokio::{runtime, sync::mpsc};
+use tokio::{
+    runtime,
+    sync::{mpsc, oneshot},
+    task::{JoinError, JoinHandle, JoinSet},
+};
 
-use crate::{media::MediaKind, text};
+use crate::{
+    media::MediaKind,
+    queue::{JobId, JobStatus, Outcome},
+    stop::{StopReason, StopRequests},
+    terminal, text,
+    video::{self, job::Job},
+};
 
 const CHANNEL_CAPACITY: usize = 64;
+
+/// How long the UI may take to end once medtui was asked to stop. Windows ends
+/// the process five seconds after its terminal was closed.
+const UI_LIMIT: Duration = Duration::from_secs(1);
 
 /// A request from the UI to the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     /// List a folder, given as an absolute path.
     OpenFolder(PathBuf),
+    /// Compress a video. Only one at a time.
+    Compress { id: JobId, source: PathBuf },
+    /// Stop a job. Does nothing if it is already over.
+    Cancel(JobId),
 }
 
 /// A result from the worker to the UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Event {
     /// The answer to [`Command::OpenFolder`].
     FolderOpened(Listing),
+    /// Replaces what was known about a job.
+    JobUpdated(JobId, JobStatus),
+    /// The last event of every job.
+    JobFinished(JobId, Outcome),
 }
 
 /// What the worker found in a folder.
@@ -52,56 +82,244 @@ pub(crate) enum EntryKind {
 }
 
 /// The UI's end of the worker's channels.
+///
+/// The channel for events closes when medtui has to stop. [`Self::stop`] then
+/// tells why. Dropping the worker stops it too, so that a panic in the UI leaves
+/// nothing behind either.
 #[derive(Debug)]
 pub(crate) struct Worker {
     pub(crate) commands: mpsc::Sender<Command>,
     pub(crate) events: mpsc::Receiver<Event>,
-    thread: JoinHandle<()>,
+    /// Both are `None` once the thread was stopped.
+    ui: Option<sync_mpsc::Sender<()>>,
+    thread: Option<thread::JoinHandle<Option<StopReason>>>,
 }
 
 impl Worker {
     pub(crate) fn spawn() -> io::Result<Self> {
+        Self::spawn_with(|| {
+            let mut requests = StopRequests::listen()?;
+            Ok(async move { requests.recv().await })
+        })
+    }
+
+    /// `listen` returns what resolves when medtui has to stop.
+    pub(crate) fn spawn_with<S>(listen: impl FnOnce() -> io::Result<S>) -> io::Result<Self>
+    where
+        S: Future<Output = StopReason> + Send + 'static,
+    {
         let (commands, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (event_tx, events) = mpsc::channel(CHANNEL_CAPACITY);
-        let runtime = runtime::Builder::new_current_thread().build()?;
+        let (ui, ui_ended) = sync_mpsc::channel();
+        let runtime = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let stop = {
+            let _context = runtime.enter();
+            listen()?
+        };
         let thread = thread::Builder::new()
             .name("medtui-worker".into())
             .spawn(move || {
                 #[cfg(target_os = "macos")]
                 crate::process::kill_orphans();
-                runtime.block_on(serve(command_rx, event_tx));
+                let reason = runtime.block_on(serve(command_rx, event_tx, stop));
+                // Waiting for a slow disk to list a folder would be pointless.
+                runtime.shutdown_background();
+                if let Some(reason) = reason {
+                    // Nothing is ever sent. FFmpeg is gone, so all that is left
+                    // is to not let a blocked terminal keep medtui alive.
+                    let ended = ui_ended.recv_timeout(UI_LIMIT);
+                    if ended == Err(sync_mpsc::RecvTimeoutError::Timeout) {
+                        terminal::exit_without_drawing(reason.code());
+                    }
+                }
+                reason
             })?;
         Ok(Self {
             commands,
             events,
-            thread,
+            ui: Some(ui),
+            thread: Some(thread),
         })
     }
 
-    /// Closes the command channel and waits for the thread to finish.
-    pub(crate) fn stop(self) {
-        let Self {
-            commands,
-            events,
-            thread,
-        } = self;
-        drop(commands);
-        drop(events);
+    /// Waits at most `limit` for the worker to end by itself.
+    pub(crate) async fn ended_within(&mut self, limit: Duration) {
+        let ended = async { while self.events.recv().await.is_some() {} };
+        // Both outcomes are fine: whoever calls this stops the worker next.
+        let _ = tokio::time::timeout(limit, ended).await;
+    }
+
+    /// Cancels the running job and waits until nothing of it is left.
+    ///
+    /// Returns why medtui was asked to stop, if it was.
+    pub(crate) fn stop(mut self) -> Option<StopReason> {
+        self.shut_down()
+    }
+
+    fn shut_down(&mut self) -> Option<StopReason> {
+        let thread = self.thread.take()?;
+        // The worker ends when the last sender is gone.
+        self.commands = mpsc::channel(1).0;
+        self.events.close();
+        // Tells the thread that the UI has ended.
+        self.ui = None;
         // A panic in the worker was already reported by the panic hook.
-        let _ = thread.join();
+        thread.join().ok().flatten()
     }
 }
 
-/// Runs until the UI closes its end of either channel.
-async fn serve(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Event>) {
-    while let Some(command) = commands.recv().await {
-        let event = match command {
-            Command::OpenFolder(folder) => Event::FolderOpened(open_folder(folder)),
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
+/// Runs until the UI closes its end of either channel, or until `stop` resolves,
+/// which is then returned. Either way, no job is left when this returns.
+///
+/// Never waits for the UI or a disk without also listening to `stop`.
+async fn serve(
+    mut commands: mpsc::Receiver<Command>,
+    events: mpsc::Sender<Event>,
+    stop: impl Future<Output = StopReason>,
+) -> Option<StopReason> {
+    let mut stop = pin!(stop);
+    let mut listings = JoinSet::new();
+    let mut running: Option<RunningJob> = None;
+
+    let reason = loop {
+        let event = tokio::select! {
+            biased;
+            reason = &mut stop => break Some(reason),
+            command = commands.recv() => {
+                match command {
+                    None => break None,
+                    Some(Command::OpenFolder(folder)) => {
+                        listings.spawn_blocking(move || open_folder(folder));
+                    }
+                    Some(Command::Compress { id, source }) => {
+                        debug_assert!(running.is_none(), "one job at a time");
+                        running = Some(RunningJob::start(id, source, events.clone()));
+                    }
+                    Some(Command::Cancel(id)) => {
+                        if let Some(job) = running.as_mut().filter(|job| job.id == id) {
+                            job.cancel();
+                        }
+                    }
+                }
+                continue;
+            }
+            Some(listing) = listings.join_next() => Event::FolderOpened(returned(listing)),
+            Some((id, outcome)) = finished(&mut running) => {
+                running = None;
+                Event::JobFinished(id, outcome)
+            }
         };
-        if events.send(event).await.is_err() {
-            break;
+        tokio::select! {
+            biased;
+            reason = &mut stop => break Some(reason),
+            sent = events.send(event) => if sent.is_err() {
+                break None;
+            },
+        }
+    };
+
+    if let Some(job) = &mut running {
+        job.cancel();
+        returned((&mut job.task).await);
+    }
+    reason
+}
+
+/// A job in a task of its own. Tokio runs it on the worker's thread, which is
+/// the one FFmpeg is tied to.
+#[derive(Debug)]
+struct RunningJob {
+    id: JobId,
+    /// Taken when the job is cancelled.
+    cancel: Option<oneshot::Sender<()>>,
+    task: JoinHandle<Outcome>,
+}
+
+impl RunningJob {
+    fn start(id: JobId, source: PathBuf, events: mpsc::Sender<Event>) -> Self {
+        let (cancel, cancelled) = oneshot::channel();
+        Self {
+            id,
+            cancel: Some(cancel),
+            task: tokio::spawn(compress(id, source, events, cancelled)),
         }
     }
+
+    fn cancel(&mut self) {
+        // Dropping it is the signal. The job may be over already.
+        self.cancel = None;
+    }
+}
+
+/// Waits for the job to end. Returns `None` at once if there is none.
+async fn finished(running: &mut Option<RunningJob>) -> Option<(JobId, Outcome)> {
+    let job = running.as_mut()?;
+    Some((job.id, returned((&mut job.task).await)))
+}
+
+/// The result of a task, or its panic, which ends the worker and thus the UI.
+fn returned<T>(result: Result<T, JoinError>) -> T {
+    result.unwrap_or_else(|error| match error.try_into_panic() {
+        Ok(cause) => panic::resume_unwind(cause),
+        Err(error) => unreachable!("tasks are never aborted: {error}"),
+    })
+}
+
+/// Compresses `source` next to itself. `cancelled` resolves to stop it.
+async fn compress(
+    id: JobId,
+    source: PathBuf,
+    events: mpsc::Sender<Event>,
+    mut cancelled: oneshot::Receiver<()>,
+) -> Outcome {
+    let job = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Outcome::Cancelled,
+        job = Job::prepare(&source, None) => job,
+    };
+    let job = match job {
+        Ok(job) => job,
+        Err(error) => return failure(&error),
+    };
+
+    let mut status = JobStatus {
+        output: Some(job.output()),
+        duration: job.duration(),
+        warning: job.dropped_tracks(),
+        ..JobStatus::default()
+    };
+    // Never waits for the UI. If it is too busy, the next update replaces this
+    // one anyway.
+    let _ = events.try_send(Event::JobUpdated(id, status.clone()));
+    let result = job.run(
+        &video::FAST_1080P,
+        |progress| {
+            status.progress = progress;
+            let _ = events.try_send(Event::JobUpdated(id, status.clone()));
+        },
+        cancelled,
+    );
+    match result.await {
+        Ok(ControlFlow::Continue(compressed)) => Outcome::Compressed(compressed),
+        Ok(ControlFlow::Break(_)) => Outcome::Cancelled,
+        Err(error) => failure(&error),
+    }
+}
+
+fn failure(error: &anyhow::Error) -> Outcome {
+    let lines = format!("{error:#}")
+        .lines()
+        .map(|line| text::sanitize(line.trim_end()).into_owned())
+        .collect();
+    Outcome::Failed(lines)
 }
 
 fn open_folder(folder: PathBuf) -> Listing {
@@ -175,6 +393,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::queue::Queue;
 
     const VIDEO: EntryKind = EntryKind::Media(MediaKind::Video);
     const IMAGE: EntryKind = EntryKind::Media(MediaKind::Image);
@@ -207,10 +426,129 @@ mod tests {
             .collect()
     }
 
+    /// A worker that nobody asks to stop.
+    fn worker() -> Worker {
+        Worker::spawn_with(|| Ok(std::future::pending())).expect("worker thread starts")
+    }
+
+    fn job_id() -> JobId {
+        Queue::default().push(PathBuf::new())
+    }
+
+    #[test]
+    fn a_failing_job_ends_with_the_reason() {
+        let dir = folder_with(&[]);
+        let mut worker = worker();
+        let id = job_id();
+        let source = dir.path().join("hilang.mp4");
+        worker
+            .commands
+            .blocking_send(Command::Compress { id, source })
+            .expect("worker accepts commands");
+
+        let event = worker.events.blocking_recv();
+
+        let Some(Event::JobFinished(finished, Outcome::Failed(reason))) = event else {
+            panic!("unexpected {event:?}");
+        };
+        assert_eq!(finished, id);
+        assert!(
+            reason[0].starts_with("file tidak bisa dibuka"),
+            "{reason:?}"
+        );
+        assert_eq!(worker.stop(), None);
+    }
+
+    /// Runs FFmpeg in `folder` to create a file for a test.
+    fn ffmpeg(folder: &Path, args: &str) {
+        let status = std::process::Command::new("ffmpeg")
+            .current_dir(folder)
+            .args(["-nostdin", "-v", "error"])
+            .args(args.split_whitespace())
+            .status();
+        assert!(status.expect("this test needs ffmpeg on PATH").success());
+    }
+
+    #[test]
+    fn dropping_the_worker_stops_its_job() {
+        let dir = folder_with(&[]);
+        // An hour of video, made by repeating ten seconds.
+        ffmpeg(
+            dir.path(),
+            "-f lavfi -i smptebars=s=1920x1080:d=10 -c:v libx264 -preset ultrafast b.mp4",
+        );
+        ffmpeg(dir.path(), "-stream_loop 359 -i b.mp4 -c copy a.mp4");
+        fs::remove_file(dir.path().join("b.mp4")).expect("removed");
+        let mut worker = worker();
+        let source = dir.path().join("a.mp4");
+        let id = job_id();
+        let command = Command::Compress { id, source };
+        worker.commands.blocking_send(command).expect("accepted");
+        // Wait until FFmpeg has written something.
+        while let Some(event) = worker.events.blocking_recv() {
+            match event {
+                Event::JobUpdated(_, status) if status.progress.out_size > Some(0) => break,
+                Event::JobUpdated(..) => {}
+                _ => panic!("unexpected {event:?}"),
+            }
+        }
+        let count = || fs::read_dir(dir.path()).expect("readable").count();
+        assert_eq!(count(), 2, "there is no part file");
+
+        drop(worker);
+
+        assert_eq!(count(), 1, "the part file is still there");
+    }
+
+    #[test]
+    fn cancelling_a_job_that_is_over_does_nothing() {
+        let mut worker = worker();
+        for command in [
+            Command::Cancel(job_id()),
+            Command::OpenFolder(PathBuf::from("hilang")),
+        ] {
+            worker.commands.blocking_send(command).expect("accepted");
+        }
+        let event = worker.events.blocking_recv();
+        assert!(matches!(event, Some(Event::FolderOpened(_))), "{event:?}");
+        worker.stop();
+    }
+
+    #[test]
+    fn a_stop_request_ends_the_worker_even_if_nobody_reads_its_events() {
+        let dir = folder_with(&[]);
+        let (request, requested) = oneshot::channel();
+        let worker = Worker::spawn_with(|| Ok(async { requested.await.expect("the test asks") }))
+            .expect("worker thread starts");
+        // More answers than fit in the channel.
+        for _ in 0..CHANNEL_CAPACITY * 2 {
+            let command = Command::OpenFolder(dir.path().to_owned());
+            worker.commands.blocking_send(command).expect("accepted");
+        }
+
+        request.send(StopReason::Hangup).expect("worker listens");
+
+        // Would hang here if the worker still waited for room in the channel.
+        while !worker.commands.is_closed() {
+            thread::yield_now();
+        }
+        assert_eq!(worker.stop(), Some(StopReason::Hangup));
+    }
+
+    #[test]
+    fn failures_cannot_carry_control_characters() {
+        let error = anyhow::anyhow!("a\x1b[31m").context("FFmpeg gagal:\nbaris\tdua");
+        let expected = ["FFmpeg gagal:", "baris\u{fffd}dua: a\u{fffd}[31m"];
+        assert_eq!(
+            failure(&error),
+            Outcome::Failed(expected.map(Into::into).into())
+        );
+    }
+
     #[test]
     fn worker_answers_over_the_event_channel() {
         let dir = folder_with(&["a.mp4"]);
-        let mut worker = Worker::spawn().expect("worker thread starts");
+        let mut worker = worker();
         worker
             .commands
             .blocking_send(Command::OpenFolder(dir.path().to_owned()))
