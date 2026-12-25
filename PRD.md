@@ -5,7 +5,7 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.14 |
+| **Versi Dokumen** | 1.15 |
 | **Tanggal** | 25 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
@@ -345,6 +345,8 @@ UI menampilkan persentase, kecepatan (misalnya `2.4x`), ETA, dan ringkasan ukura
 **`PR_SET_PDEATHSIG` terikat ke thread, bukan proses.** FFmpeg ikut mati saat thread yang menjalankannya berhenti. Karena itu, FFmpeg harus dijalankan dari thread yang hidup selama aplikasi berjalan, bukan dari `spawn_blocking`.
 
 **Menulis ke terminal bisa tertahan tanpa batas waktu,** misalnya setelah `Ctrl+S`, atau di Console Host Windows selama teks diseleksi. Thread yang menghentikan FFmpeg tidak boleh ikut menulis ke terminal. Kalau ikut, FFmpeg tetap berjalan dan `.part` tertinggal, karena Windows mematikan aplikasi sekitar 5 detik setelah jendelanya ditutup. Karena itu, di TUI permintaan berhenti diterima oleh worker, bukan thread UI. Jika satu detik setelah pembersihan UI masih tertahan, medtui keluar tanpa mengembalikan tampilan terminal.
+
+**Di Windows, file bisa masih terbuka sesaat setelah FFmpeg berhenti,** misalnya jika FFmpeg dijalankan lewat *shim* Chocolatey atau filenya sedang diperiksa antivirus. Selama itu Windows menolak menghapus dan mengganti nama file. Karena itu, keduanya dicoba ulang selama paling lama 2 detik.
 
 **Deteksi macet memakai dua sinyal.** Baris progress saja tidak cukup: FFmpeg tetap mengirimnya saat input macet, dan berhenti mengirimnya saat `+faststart` menulis ulang file di akhir. Selama tahap akhir itu, UI menampilkan status "Menyelesaikan file". Perubahan `.part` dilihat dari ukuran dan waktu modifikasinya. Di Windows, keduanya mungkin terlambat diperbarui selama file masih terbuka, jadi perlu diuji di Fase 1.
 
@@ -735,3 +737,9 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | 2.5.1 | Menambah aturan menambah video selagi antrean berjalan dan urutan job |
 | 2.5.3 | Nama output yang hanya berbeda huruf besar-kecil dianggap sama |
 | 4.1 | Dialog batal semua mengikuti dialog keluar; menambah aturan sorotan yang mengikuti job berjalan |
+
+## Lampiran N. Perubahan dari Versi 1.14
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.5.4 | Menghapus dan mengganti nama `.part` dicoba ulang di Windows selama file masih terbuka |

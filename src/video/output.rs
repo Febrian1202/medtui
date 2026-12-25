@@ -159,7 +159,7 @@ impl PartFile {
             // fails if someone else took it while the job was running.
             match File::create_new(&output) {
                 Ok(_) => {
-                    return match fs::rename(&self.path, &output) {
+                    return match once_closed(|| fs::rename(&self.path, &output)) {
                         Ok(()) => Ok(output),
                         Err(error) => {
                             // Only our own empty placeholder is removed.
@@ -183,8 +183,45 @@ impl PartFile {
 impl Drop for PartFile {
     fn drop(&mut self) {
         // Already gone after a commit, or if FFmpeg never created it.
-        let _ = fs::remove_file(&self.path);
+        let _ = once_closed(|| fs::remove_file(&self.path));
     }
+}
+
+/// Runs `change`, which deletes or renames a file that a child process used.
+///
+/// Windows refuses that as long as anyone has the file open. A process that was
+/// started by a launcher may be counted as ended a moment before its files are
+/// closed, and virus scanners look into new files too. So this tries again for a
+/// while, but not for long: Windows kills medtui about five seconds after its
+/// window was closed.
+#[cfg(windows)]
+fn once_closed(change: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    const LIMIT: Duration = Duration::from_secs(2);
+    const PAUSE: Duration = Duration::from_millis(20);
+
+    let is_open = |error: &io::Error| {
+        error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_SHARING_VIOLATION.0)
+    };
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        match change() {
+            Err(error) if is_open(&error) && Instant::now() < deadline => thread::sleep(PAUSE),
+            result => return result,
+        }
+    }
+}
+
+/// Runs `change`. Open files don't get in the way here.
+#[cfg(unix)]
+fn once_closed(change: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    change()
 }
 
 #[cfg(test)]
@@ -242,6 +279,50 @@ mod tests {
         let mut kept = kept.to_vec();
         kept.sort();
         assert_eq!(names(folder.path()), kept);
+    }
+
+    /// Opens `path` like FFmpeg does, which keeps others from deleting or renaming
+    /// it, and closes it a moment later.
+    #[cfg(windows)]
+    fn hold_for_a_moment(path: &Path) -> std::thread::JoinHandle<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+        let mut options = File::options();
+        options.write(true).create(true).truncate(true);
+        let file = options.share_mode(FILE_SHARE_READ).open(path);
+        let file = file.expect("opens");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(file);
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_part_file_that_is_still_open_is_deleted_once_it_is_closed() {
+        let folder = tempfile::tempdir().expect("temp dir");
+        let part = part(Path::new("a.mkv"), folder.path());
+        let holder = hold_for_a_moment(part.path());
+
+        drop(part);
+
+        assert!(names(folder.path()).is_empty(), "the part file is left");
+        holder.join().expect("no panic");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_result_that_is_still_open_gets_its_name_once_it_is_closed() {
+        let folder = tempfile::tempdir().expect("temp dir");
+        let part = part(Path::new("a.mkv"), folder.path());
+        let holder = hold_for_a_moment(part.path());
+
+        let output = part.commit().expect("renamed");
+
+        assert_eq!(output, folder.path().join("a_converted.mp4"));
+        assert_eq!(names(folder.path()), ["a_converted.mp4"]);
+        holder.join().expect("no panic");
     }
 
     #[test]
