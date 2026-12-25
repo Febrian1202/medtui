@@ -13,7 +13,7 @@ use anyhow::{Context, ensure};
 use super::{
     EXTENSION, VideoSettings,
     encode::encode,
-    output::{PartFile, remove_stale_parts},
+    output::{OutputName, PartFile, ReservedNames, remove_stale_parts},
     probe::{Metadata, probe},
     progress::Progress,
     tools::Tools,
@@ -39,6 +39,18 @@ pub(crate) struct Compressed {
     pub(crate) source_size: u64,
     pub(crate) output_size: u64,
     pub(crate) shortened: Option<Shortened>,
+}
+
+impl Compressed {
+    /// Whether the result takes more space than its source.
+    pub(crate) fn has_grown(&self) -> bool {
+        self.output_size > self.source_size
+    }
+
+    /// Whether the user should have a look at the result.
+    pub(crate) fn needs_attention(&self) -> bool {
+        self.shortened.is_some() || self.has_grown()
+    }
 }
 
 /// A result that ends well before its source does. FFmpeg calls it a success
@@ -68,10 +80,20 @@ impl Shortened {
     }
 }
 
+/// Reserves a name for the result of `source`, which is saved next to it or in
+/// `output_dir` if given.
+pub(crate) fn reserve_output(
+    names: &ReservedNames,
+    source: &Path,
+    output_dir: Option<&Path>,
+) -> OutputName {
+    let folder = output_dir.or(source.parent()).unwrap_or(Path::new(""));
+    names.reserve(source, folder, EXTENSION)
+}
+
 impl Job {
-    /// Checks `source` and picks a name for the result, which is saved next to
-    /// it or in `output_dir` if given.
-    pub(crate) async fn prepare(source: &Path, output_dir: Option<&Path>) -> anyhow::Result<Self> {
+    /// Checks `source`, whose result will be called `output`.
+    pub(crate) async fn prepare(source: &Path, output: OutputName) -> anyhow::Result<Self> {
         let file = fs::metadata(source).context("file tidak bisa dibuka")?;
         ensure!(file.is_file(), "ini bukan file");
 
@@ -79,14 +101,13 @@ impl Job {
         let metadata = probe(&tools, source).await?;
         ensure!(metadata.has_video(), "file ini tidak punya trek video");
 
-        let folder = output_dir.or(source.parent()).unwrap_or(Path::new(""));
-        remove_stale_parts(folder);
+        remove_stale_parts(output.folder());
         Ok(Self {
             tools,
             source: source.to_owned(),
             source_size: file.len(),
             metadata,
-            part: PartFile::new(source, folder, EXTENSION),
+            part: PartFile::new(output),
         })
     }
 
@@ -219,5 +240,20 @@ mod tests {
             metadata(Some(20.0), Some(5.0))
         ));
         assert!(!check(metadata(None, None), metadata(Some(3.0), Some(3.0))));
+    }
+
+    #[test]
+    fn only_a_result_above_the_size_of_its_source_has_grown() {
+        for (source_size, output_size, has_grown) in
+            [(100, 112, true), (100, 100, false), (100, 38, false)]
+        {
+            let compressed = Compressed {
+                output: "a_converted.mp4".into(),
+                source_size,
+                output_size,
+                shortened: None,
+            };
+            assert_eq!(compressed.has_grown(), has_grown, "{output_size}");
+        }
     }
 }

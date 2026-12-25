@@ -55,6 +55,12 @@ pub fn names(folder: &Path) -> Vec<String> {
     names
 }
 
+/// Creates a second of video that gets smaller when it is compressed.
+pub fn small_clip(folder: &Path, name: &str) {
+    let input = format!("-f lavfi -i testsrc2=s=640x360:d=1 {FAST} -crf 1");
+    clip(folder, name, &input);
+}
+
 /// Creates a source that takes far longer to encode than any test runs. The
 /// picture doesn't move, which keeps an hour of video small.
 pub fn long_clip(folder: &Path, name: &str) {

@@ -13,7 +13,7 @@ use std::{
 
 use serde_json::Value;
 
-use common::{FAST, clip, folder, medtui, names, truncated_clip};
+use common::{FAST, clip, folder, medtui, names, small_clip, truncated_clip};
 
 fn compress(folder: &Path, args: &[&str]) -> Output {
     medtui(folder, &["--preset", "fast-1080p"])
@@ -310,13 +310,9 @@ fn missing_ffmpeg_stops_with_instructions() {
 #[test]
 fn wrong_arguments_exit_with_code_2() {
     let dir = folder();
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 4] = [
         (&["--preset", "cepat", "a.mp4"], "fast-1080p"),
         (&["--preset", "fast-1080p"], "PATH"),
-        (
-            &["--preset", "fast-1080p", "a.mp4", "b.mp4"],
-            "baru bisa satu video per perintah",
-        ),
         (&["--output-dir", ".", "a.mp4"], "--preset"),
         (
             &[
@@ -352,6 +348,97 @@ fn unknown_duration_shows_processed_time_and_size() {
     assert!(!stderr.contains("sisa"), "{stderr}");
     assert!(!line.contains('%'), "{line}");
     assert_decodes(&dir.path().join("a_converted.mp4"));
+}
+
+#[test]
+fn a_batch_goes_on_after_a_failure_and_ends_with_a_summary() {
+    let dir = folder();
+    small_clip(dir.path(), "a.mp4");
+    fs::write(dir.path().join("rusak.mp4"), "bukan video").expect("written");
+    fs::write(dir.path().join("c.png"), "").expect("written");
+    small_clip(dir.path(), "c.mp4");
+
+    let output = compress(
+        dir.path(),
+        &["a.mp4", "rusak.mp4", "hilang.mp4", "c.png", "c.mp4"],
+    );
+
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "a_converted.mp4\nc_converted.mp4\n"
+    );
+    let position = |text: &str| {
+        let position = stderr.find(text);
+        position.unwrap_or_else(|| panic!("no {text:?} in {stderr}"))
+    };
+    let order = [
+        "[1/5] a.mp4\n",
+        "Selesai: ",
+        "[2/5] rusak.mp4\n",
+        "Gagal: rusak.mp4: ",
+        "Invalid data found",
+        "[3/5] hilang.mp4\n",
+        "Gagal: hilang.mp4: ",
+        "[4/5] c.png\n",
+        "Gagal: c.png: ini file gambar",
+        "[5/5] c.mp4\n",
+    ]
+    .map(position);
+    assert!(order.is_sorted(), "{stderr}");
+    assert!(stderr.ends_with("\n2 berhasil, 3 gagal\n"), "{stderr}");
+    assert_eq!(
+        names(dir.path()),
+        [
+            "a.mp4",
+            "a_converted.mp4",
+            "c.mp4",
+            "c.png",
+            "c_converted.mp4",
+            "rusak.mp4"
+        ]
+    );
+}
+
+#[test]
+fn sources_with_the_same_stem_get_different_results() {
+    let dir = folder();
+    fs::create_dir(dir.path().join("hasil")).expect("created");
+    // Told apart by their size.
+    for (name, size) in [("a.mkv", "320x180"), ("a.mp4", "160x90")] {
+        let input = format!("-f lavfi -i testsrc2=s={size}:d=0.2 {FAST}");
+        clip(dir.path(), name, &input);
+    }
+    let result = |name: &str| Path::new("hasil").join(name);
+
+    let output = compress(dir.path(), &["--output-dir", "hasil", "a.mkv", "a.mp4"]);
+
+    let expected = [result("a_converted.mp4"), result("a_converted_1.mp4")];
+    let paths = expected.each_ref().map(|path| path.to_string_lossy());
+    assert_result(&output, &paths.join("\n"));
+    let size = |path: &Path| dimensions(&dir.path().join(path));
+    assert_eq!(size(&expected[0]), (320, 180));
+    assert_eq!(size(&expected[1]), (160, 90));
+}
+
+#[test]
+fn a_result_larger_than_its_source_is_saved_with_a_warning() {
+    let dir = folder();
+    // Encoded at such a low quality that the preset has to spend more.
+    let input = "-f lavfi -i testsrc2=s=320x180:d=1,noise=alls=60:allf=t -c:v libx264 -crf 45";
+    clip(dir.path(), "a.mp4", input);
+
+    let output = compress(dir.path(), &["a.mp4"]);
+
+    assert_result(&output, "a_converted.mp4");
+    let size = |name: &str| fs::metadata(dir.path().join(name)).expect("exists").len();
+    assert!(size("a_converted.mp4") > size("a.mp4"));
+    let stderr = stderr(&output);
+    let warning = stderr
+        .lines()
+        .find(|line| line.starts_with("! lebih besar (+"));
+    assert!(warning.is_some_and(|line| line.ends_with("%)")), "{stderr}");
 }
 
 /// FFmpeg exits with code 0 for these.
@@ -400,7 +487,7 @@ fn a_source_that_is_whole_gets_no_warning() {
         let output = compress(dir.path(), &[name]);
         assert_eq!(output.status.code(), Some(0), "{name}");
         assert!(
-            !stderr(&output).contains('!'),
+            !stderr(&output).contains("lebih pendek"),
             "{name}: {}",
             stderr(&output)
         );

@@ -140,6 +140,7 @@ mod unix {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
     use super::*;
+    use crate::common::small_clip;
 
     fn send(signal: &str, pid: u32) {
         let status = Command::new("kill")
@@ -163,6 +164,20 @@ mod unix {
         fs::write(&file, script).expect("written");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("executable");
         dir
+    }
+
+    #[test]
+    fn a_signal_stops_the_whole_batch() {
+        let dir = folder();
+        long_clip(dir.path(), "a.mp4");
+        small_clip(dir.path(), "b.mp4");
+        let files = ["--preset", "fast-1080p", "a.mp4", "b.mp4"];
+        let mut encoding = Encoding::start(medtui(dir.path(), &files), dir.path());
+
+        send("INT", encoding.child.id());
+
+        assert_eq!(encoding.wait_for_exit().code(), Some(130));
+        assert_eq!(names(dir.path()), ["a.mp4", "b.mp4"]);
     }
 
     #[test]

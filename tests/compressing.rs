@@ -13,8 +13,8 @@ use std::{
 };
 
 use common::{
-    FAST, clip, folder, is_encoding, long_clip, names, part_file, session::Session, truncated_clip,
-    wait_until,
+    FAST, clip, folder, is_encoding, long_clip, names, part_file, session::Session, small_clip,
+    truncated_clip, wait_until,
 };
 
 const STOP_LIMIT: Duration = Duration::from_secs(5);
@@ -164,6 +164,100 @@ fn c_cancels_the_job_from_every_panel() {
             .wait_for_all(&["– a.mp4", "dibatalkan", "1 dibatalkan"]);
         encoding.assert_nothing_left(dir.path());
     }
+}
+
+#[test]
+fn a_batch_goes_on_after_a_broken_file_and_sums_up_the_results() {
+    let dir = folder();
+    small_clip(dir.path(), "a.mkv");
+    small_clip(dir.path(), "a.mp4");
+    std::fs::write(dir.path().join("b.mp4"), "bukan video").expect("written");
+    truncated_clip(dir.path(), "c.mp4", "-movflags +faststart");
+    let files = ["a.mkv", "a.mp4", "b.mp4", "c.mp4"];
+    let mut session = Session::medtui_in(dir.path(), &files);
+    session.wait_for_all(&["Mulai 4 video", "4 ditandai"]);
+
+    session.send("\r");
+
+    session.wait_for_all(&[
+        "✓ a.mkv",
+        "✓ a.mp4",
+        "✗ b.mp4",
+        "gagal: ",
+        "! c.mp4",
+        "lebih pendek",
+        "2 berhasil  1 peringatan  1 gagal",
+        // Only the broken file can be tried again.
+        "1 ditandai",
+    ]);
+    assert_eq!(
+        names(dir.path()),
+        [
+            "a.mkv",
+            "a.mp4",
+            "a_converted.mp4",
+            "a_converted_1.mp4",
+            "b.mp4",
+            "c.mp4",
+            "c_converted.mp4",
+        ]
+    );
+}
+
+#[test]
+fn cancelling_the_running_job_goes_on_with_the_next_one() {
+    let dir = folder();
+    long_clip(dir.path(), "a.mp4");
+    small_clip(dir.path(), "b.mp4");
+    let mut session = Session::medtui_in(dir.path(), &["a.mp4", "b.mp4"]);
+    session.wait_for_all(&["Mulai 2 video"]);
+    session.send("\r");
+    let part = part_file(dir.path(), session.child.process_id().expect("has a PID"));
+    let mut encoding = Encoding { session, part };
+    encoding
+        .session
+        .wait_for_all(&["▸● a.mp4", "%", "· b.mp4", "menunggu"]);
+
+    encoding.session.send("c");
+
+    encoding.session.wait_for_all(&[
+        "– a.mp4",
+        // The highlight moved along.
+        "▸✓ b.mp4",
+        "1 berhasil  1 dibatalkan",
+    ]);
+    assert!(!is_encoding(&encoding.part), "FFmpeg still runs");
+    assert_eq!(names(dir.path()), ["a.mp4", "b.mp4", "b_converted.mp4"]);
+}
+
+#[test]
+fn cancelling_everything_asks_first_and_leaves_nothing_behind() {
+    let dir = folder();
+    long_clip(dir.path(), "a.mp4");
+    for name in ["b.mp4", "c.mp4"] {
+        small_clip(dir.path(), name);
+    }
+    let mut session = Session::medtui_in(dir.path(), &["a.mp4", "b.mp4", "c.mp4"]);
+    session.wait_for_all(&["Mulai 3 video"]);
+    session.send("\r");
+    let part = part_file(dir.path(), session.child.process_id().expect("has a PID"));
+    let mut encoding = Encoding { session, part };
+    encoding
+        .session
+        .wait_for_all(&["● a.mp4", "%", "· b.mp4", "· c.mp4", "menunggu"]);
+
+    encoding.session.send("C");
+    encoding.session.wait_for_all(&[
+        "Batalkan semua?",
+        "1 video sedang diproses dan 2 masih menunggu.",
+    ]);
+    encoding.session.send("y");
+
+    encoding
+        .session
+        .wait_for_all(&["– a.mp4", "– b.mp4", "– c.mp4", "3 dibatalkan"]);
+    assert!(!is_encoding(&encoding.part), "FFmpeg still runs");
+    assert_eq!(names(dir.path()), ["a.mp4", "b.mp4", "c.mp4"]);
 }
 
 #[test]

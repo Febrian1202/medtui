@@ -5,9 +5,8 @@ use std::{
 };
 
 use clap::{
-    CommandFactory, Parser, ValueEnum,
+    Parser, ValueEnum,
     builder::{PathBufValueParser, TypedValueParser},
-    error::ErrorKind,
 };
 
 /// Kompres video dan konversi gambar dari terminal.
@@ -27,8 +26,8 @@ struct Cli {
     )]
     output_dir: Option<PathBuf>,
 
-    /// Folder yang dibuka, atau file yang dimuat. Dengan --preset, satu video
-    /// yang dikompres. Tulis `--` sebelum nama yang diawali `-`.
+    /// Folder yang dibuka, atau file yang dimuat. Dengan --preset, video yang
+    /// dikompres satu per satu. Tulis `--` sebelum nama yang diawali `-`.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
 }
@@ -44,18 +43,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     color_eyre::install().expect("no other error hook is installed");
 
-    let result = match (cli.preset, cli.paths.as_slice()) {
-        (Some(Preset::Fast1080p), [file]) => {
-            medtui::headless::compress(file, cli.output_dir.as_deref())
+    let result = match cli.preset {
+        // Clap refuses a preset without any path.
+        Some(Preset::Fast1080p) => {
+            medtui::headless::compress(&cli.paths, cli.output_dir.as_deref())
         }
-        // Clap already refuses a preset without any path.
-        (Some(Preset::Fast1080p), _) => Cli::command()
-            .error(
-                ErrorKind::TooManyValues,
-                "baru bisa satu video per perintah",
-            )
-            .exit(),
-        (None, paths) => medtui::run(paths),
+        None => medtui::run(&cli.paths),
     };
     match result {
         Ok(code) => code,
@@ -77,6 +70,8 @@ fn existing_folder(path: PathBuf) -> Result<PathBuf, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
     use super::*;
 
     #[test]

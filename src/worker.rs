@@ -4,6 +4,7 @@
 //! may hold back output for as long as it likes, and drawing blocks until then.
 
 use std::{
+    collections::VecDeque,
     env,
     ffi::OsString,
     fs, io,
@@ -29,7 +30,11 @@ use crate::{
     queue::{JobId, JobStatus, Outcome},
     stop::{StopReason, StopRequests},
     terminal, text,
-    video::{self, job::Job},
+    video::{
+        self,
+        job::{Job, reserve_output},
+        output::{OutputName, ReservedNames},
+    },
 };
 
 const CHANNEL_CAPACITY: usize = 64;
@@ -43,10 +48,13 @@ const UI_LIMIT: Duration = Duration::from_secs(1);
 pub(crate) enum Command {
     /// List a folder, given as an absolute path.
     OpenFolder(PathBuf),
-    /// Compress a video. Only one at a time.
-    Compress { id: JobId, source: PathBuf },
-    /// Stop a job. Does nothing if it is already over.
+    /// Compress videos, one after another. They come after those of earlier
+    /// commands.
+    Compress(Vec<(JobId, PathBuf)>),
+    /// Stop a job, or don't start it. Does nothing if it is already over.
     Cancel(JobId),
+    /// Like [`Command::Cancel`], for every job that isn't over yet.
+    CancelAll,
 }
 
 /// A result from the worker to the UI.
@@ -56,6 +64,11 @@ pub(crate) enum Event {
     FolderOpened(Listing),
     /// The details of a file in [`Worker::wanted`].
     FileInspected(PathBuf, Inspected),
+    /// The answer to [`Command::Compress`]: where each result will go, unless
+    /// another program takes the name first.
+    OutputsReserved(Vec<(JobId, PathBuf)>),
+    /// It is the job's turn. Not sent if it is cancelled before that.
+    JobStarted(JobId),
     /// Replaces what was known about a job.
     JobUpdated(JobId, JobStatus),
     /// The last event of every job.
@@ -162,7 +175,7 @@ impl Worker {
         let _ = tokio::time::timeout(limit, ended).await;
     }
 
-    /// Cancels the running job and waits until nothing of it is left.
+    /// Cancels every job and waits until nothing of them is left.
     ///
     /// Returns why medtui was asked to stop, if it was.
     pub(crate) fn stop(mut self) -> Option<StopReason> {
@@ -200,41 +213,42 @@ async fn serve(
     let mut stop = pin!(stop);
     let mut listings = JoinSet::new();
     let mut inspector = Inspector::default();
-    let mut running: Option<RunningJob> = None;
+    let mut jobs = Jobs::default();
 
     let reason = loop {
-        let event = tokio::select! {
-            biased;
-            reason = &mut stop => break Some(reason),
-            command = commands.recv() => {
-                match command {
+        // Whatever the queue has to say comes first. Sending it listens to `stop`.
+        let event = match jobs.advance(&events) {
+            Some(event) => event,
+            None => tokio::select! {
+                biased;
+                reason = &mut stop => break Some(reason),
+                command = commands.recv() => match command {
                     None => break None,
                     Some(Command::OpenFolder(folder)) => {
                         listings.spawn_blocking(move || open_folder(folder));
+                        continue;
                     }
-                    Some(Command::Compress { id, source }) => {
-                        debug_assert!(running.is_none(), "one job at a time");
-                        running = Some(RunningJob::start(id, source, events.clone()));
-                    }
+                    Some(Command::Compress(sources)) => Event::OutputsReserved(jobs.add(sources)),
                     Some(Command::Cancel(id)) => {
-                        if let Some(job) = running.as_mut().filter(|job| job.id == id) {
-                            job.cancel();
-                        }
+                        jobs.cancel(id);
+                        continue;
                     }
+                    Some(Command::CancelAll) => {
+                        jobs.cancel_all();
+                        continue;
+                    }
+                },
+                Ok(()) = wanted.changed() => {
+                    let wanted = wanted.borrow_and_update().clone();
+                    inspector.want(wanted);
+                    continue;
                 }
-                continue;
-            }
-            Ok(()) = wanted.changed() => {
-                let wanted = wanted.borrow_and_update().clone();
-                inspector.want(wanted);
-                continue;
-            }
-            Some(listing) = listings.join_next() => Event::FolderOpened(returned(listing)),
-            Some((id, outcome)) = finished(&mut running) => {
-                running = None;
-                Event::JobFinished(id, outcome)
-            }
-            Some((file, inspected)) = inspector.next() => Event::FileInspected(file, inspected),
+                Some(listing) = listings.join_next() => Event::FolderOpened(returned(listing)),
+                Some((id, outcome)) = jobs.finished() => Event::JobFinished(id, outcome),
+                Some((file, inspected)) = inspector.next() => {
+                    Event::FileInspected(file, inspected)
+                }
+            },
         };
         tokio::select! {
             biased;
@@ -245,11 +259,91 @@ async fn serve(
         }
     };
 
-    if let Some(job) = &mut running {
-        job.cancel();
-        returned((&mut job.task).await);
-    }
+    jobs.stop().await;
     reason
+}
+
+/// The videos to compress. Only one runs at a time, because an encoder already
+/// uses many cores.
+#[derive(Debug, Default)]
+struct Jobs {
+    names: ReservedNames,
+    waiting: VecDeque<WaitingJob>,
+    running: Option<RunningJob>,
+    /// Never started, and the UI doesn't know yet.
+    cancelled: VecDeque<JobId>,
+}
+
+#[derive(Debug)]
+struct WaitingJob {
+    id: JobId,
+    source: PathBuf,
+    output: OutputName,
+}
+
+impl Jobs {
+    /// Reserves a name for each result, and returns them.
+    fn add(&mut self, sources: Vec<(JobId, PathBuf)>) -> Vec<(JobId, PathBuf)> {
+        let first = self.waiting.len();
+        self.waiting
+            .extend(sources.into_iter().map(|(id, source)| WaitingJob {
+                id,
+                output: reserve_output(&self.names, &source, None),
+                source,
+            }));
+        self.waiting
+            .range(first..)
+            .map(|job| (job.id, job.output.path()))
+            .collect()
+    }
+
+    /// Starts the next job if none is running. Returns what the UI has to know
+    /// about that or about a cancelled job, one at a time.
+    fn advance(&mut self, events: &mpsc::Sender<Event>) -> Option<Event> {
+        if let Some(id) = self.cancelled.pop_front() {
+            return Some(Event::JobFinished(id, Outcome::Cancelled));
+        }
+        if self.running.is_some() {
+            return None;
+        }
+        let job = self.waiting.pop_front()?;
+        let id = job.id;
+        self.running = Some(RunningJob::start(job, events.clone()));
+        Some(Event::JobStarted(id))
+    }
+
+    fn cancel(&mut self, id: JobId) {
+        if let Some(job) = self.running.as_mut().filter(|job| job.id == id) {
+            job.cancel();
+        } else if let Some(index) = self.waiting.iter().position(|job| job.id == id) {
+            self.waiting.remove(index);
+            self.cancelled.push_back(id);
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        if let Some(job) = &mut self.running {
+            job.cancel();
+        }
+        self.cancelled
+            .extend(self.waiting.drain(..).map(|job| job.id));
+    }
+
+    /// Waits for the running job to end. Returns `None` at once if there is none.
+    /// Nothing is lost if this is cancelled.
+    async fn finished(&mut self) -> Option<(JobId, Outcome)> {
+        let job = self.running.as_mut()?;
+        let outcome = returned((&mut job.task).await);
+        let id = job.id;
+        self.running = None;
+        Some((id, outcome))
+    }
+
+    /// Cancels everything and waits until nothing of it is left.
+    async fn stop(mut self) {
+        self.cancel_all();
+        self.finished().await;
+    }
 }
 
 /// A job in a task of its own. Tokio runs it on the worker's thread, which is
@@ -263,12 +357,12 @@ struct RunningJob {
 }
 
 impl RunningJob {
-    fn start(id: JobId, source: PathBuf, events: mpsc::Sender<Event>) -> Self {
+    fn start(job: WaitingJob, events: mpsc::Sender<Event>) -> Self {
         let (cancel, cancelled) = oneshot::channel();
         Self {
-            id,
+            id: job.id,
             cancel: Some(cancel),
-            task: tokio::spawn(compress(id, source, events, cancelled)),
+            task: tokio::spawn(compress(job, events, cancelled)),
         }
     }
 
@@ -276,12 +370,6 @@ impl RunningJob {
         // Dropping it is the signal. The job may be over already.
         self.cancel = None;
     }
-}
-
-/// Waits for the job to end. Returns `None` at once if there is none.
-async fn finished(running: &mut Option<RunningJob>) -> Option<(JobId, Outcome)> {
-    let job = running.as_mut()?;
-    Some((job.id, returned((&mut job.task).await)))
 }
 
 /// The result of a task, or its panic, which ends the worker and thus the UI.
@@ -292,17 +380,16 @@ pub(crate) fn returned<T>(result: Result<T, JoinError>) -> T {
     })
 }
 
-/// Compresses `source` next to itself. `cancelled` resolves to stop it.
+/// Runs one job. `cancelled` resolves to stop it.
 async fn compress(
-    id: JobId,
-    source: PathBuf,
+    WaitingJob { id, source, output }: WaitingJob,
     events: mpsc::Sender<Event>,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Outcome {
     let job = tokio::select! {
         biased;
         _ = &mut cancelled => return Outcome::Cancelled,
-        job = Job::prepare(&source, None) => job,
+        job = Job::prepare(&source, output) => job,
     };
     let job = match job {
         Ok(job) => job,
@@ -455,7 +542,7 @@ mod tests {
     }
 
     fn job_id() -> JobId {
-        Queue::default().push(PathBuf::new())
+        Queue::default().add(vec![PathBuf::new()])[0].0
     }
 
     #[test]
@@ -466,15 +553,23 @@ mod tests {
         let source = dir.path().join("hilang.mp4");
         worker
             .commands
-            .blocking_send(Command::Compress { id, source })
+            .blocking_send(Command::Compress(vec![(id, source)]))
             .expect("worker accepts commands");
 
-        let event = worker.events.blocking_recv();
+        let events: Vec<_> = (0..3)
+            .map_while(|_| worker.events.blocking_recv())
+            .collect();
 
-        let Some(Event::JobFinished(finished, Outcome::Failed(reason))) = event else {
-            panic!("unexpected {event:?}");
+        let [
+            Event::OutputsReserved(outputs),
+            Event::JobStarted(started),
+            Event::JobFinished(finished, Outcome::Failed(reason)),
+        ] = &events[..]
+        else {
+            panic!("unexpected {events:?}");
         };
-        assert_eq!(finished, id);
+        assert_eq!(outputs[..], [(id, dir.path().join("hilang_converted.mp4"))]);
+        assert_eq!((*started, *finished), (id, id));
         assert!(
             reason[0].starts_with("file tidak bisa dibuka"),
             "{reason:?}"
@@ -492,35 +587,149 @@ mod tests {
         assert!(status.expect("this test needs ffmpeg on PATH").success());
     }
 
-    #[test]
-    fn dropping_the_worker_stops_its_job() {
-        let dir = folder_with(&[]);
-        // An hour of video, made by repeating ten seconds.
-        ffmpeg(
-            dir.path(),
-            "-f lavfi -i smptebars=s=1920x1080:d=10 -c:v libx264 -preset ultrafast b.mp4",
-        );
-        ffmpeg(dir.path(), "-stream_loop 359 -i b.mp4 -c copy a.mp4");
-        fs::remove_file(dir.path().join("b.mp4")).expect("removed");
-        let mut worker = worker();
-        let source = dir.path().join("a.mp4");
-        let id = job_id();
-        let command = Command::Compress { id, source };
+    fn names_in(folder: &Path) -> Vec<String> {
+        listed(folder).into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// Asks `worker` to compress `names`, and returns their jobs.
+    fn compress_all(worker: &Worker, folder: &Path, names: &[&str]) -> Vec<JobId> {
+        let sources = names.iter().map(|name| folder.join(name)).collect();
+        let jobs = Queue::default().add(sources);
+        let ids = jobs.iter().map(|&(id, _)| id).collect();
+        let command = Command::Compress(jobs);
         worker.commands.blocking_send(command).expect("accepted");
-        // Wait until FFmpeg has written something.
+        ids
+    }
+
+    /// The outcome of each job, in the order they end. Asserts that no job
+    /// starts before the one ahead of it is over.
+    fn outcomes(worker: &mut Worker, count: usize) -> Vec<(JobId, Outcome)> {
+        let mut outcomes = Vec::new();
+        let mut running = None;
+        while outcomes.len() < count {
+            match worker.events.blocking_recv().expect("worker runs") {
+                Event::JobStarted(id) => assert_eq!(running.replace(id), None),
+                Event::JobFinished(id, outcome) => {
+                    if running == Some(id) {
+                        running = None;
+                    }
+                    outcomes.push((id, outcome));
+                }
+                _ => {}
+            }
+        }
+        outcomes
+    }
+
+    #[test]
+    fn a_broken_file_does_not_stop_the_ones_after_it() {
+        let dir = folder_with(&["b.mp4"]);
+        let clip = "-f lavfi -i testsrc2=s=320x180:d=0.2 -c:v libx264 -preset ultrafast";
+        ffmpeg(dir.path(), &format!("{clip} a.mp4"));
+        ffmpeg(dir.path(), &format!("{clip} c.mp4"));
+        let mut worker = worker();
+        let ids = compress_all(&worker, dir.path(), &["a.mp4", "b.mp4", "c.mp4"]);
+
+        let outcomes = outcomes(&mut worker, 3);
+
+        let order: Vec<_> = outcomes.iter().map(|&(id, _)| id).collect();
+        assert_eq!(order, ids);
+        let [
+            (_, Outcome::Compressed(_)),
+            (_, Outcome::Failed(_)),
+            (_, Outcome::Compressed(_)),
+        ] = &outcomes[..]
+        else {
+            panic!("unexpected {outcomes:?}");
+        };
+        assert_eq!(
+            names_in(dir.path()),
+            [
+                "a.mp4",
+                "a_converted.mp4",
+                "b.mp4",
+                "c.mp4",
+                "c_converted.mp4"
+            ]
+        );
+        worker.stop();
+    }
+
+    #[test]
+    fn names_are_reserved_for_the_whole_batch_at_once() {
+        let dir = folder_with(&["a.mov", "a.avi"]);
+        let mut worker = worker();
+        let ids = compress_all(&worker, dir.path(), &["a.avi", "a.mov"]);
+        let event = worker.events.blocking_recv();
+        let expected = vec![
+            (ids[0], dir.path().join("a_converted.mp4")),
+            (ids[1], dir.path().join("a_converted_1.mp4")),
+        ];
+        assert_eq!(event, Some(Event::OutputsReserved(expected)));
+        worker.stop();
+    }
+
+    /// Creates an hour of video, made by repeating ten seconds.
+    fn long_clip(folder: &Path, name: &str) {
+        ffmpeg(
+            folder,
+            "-f lavfi -i smptebars=s=1920x1080:d=10 -c:v libx264 -preset ultrafast short.mp4",
+        );
+        ffmpeg(
+            folder,
+            &format!("-stream_loop 359 -i short.mp4 -c copy {name}"),
+        );
+        fs::remove_file(folder.join("short.mp4")).expect("removed");
+    }
+
+    /// Waits until FFmpeg has written something.
+    fn wait_for_output(worker: &mut Worker) {
         while let Some(event) = worker.events.blocking_recv() {
             match event {
-                Event::JobUpdated(_, status) if status.progress.out_size > Some(0) => break,
-                Event::JobUpdated(..) => {}
+                Event::JobUpdated(_, status) if status.progress.out_size > Some(0) => return,
+                Event::OutputsReserved(_) | Event::JobStarted(_) | Event::JobUpdated(..) => {}
                 _ => panic!("unexpected {event:?}"),
             }
         }
+    }
+
+    #[test]
+    fn dropping_the_worker_stops_its_job() {
+        let dir = folder_with(&[]);
+        long_clip(dir.path(), "a.mp4");
+        let mut worker = worker();
+        compress_all(&worker, dir.path(), &["a.mp4", "a.mp4"]);
+        wait_for_output(&mut worker);
         let count = || fs::read_dir(dir.path()).expect("readable").count();
         assert_eq!(count(), 2, "there is no part file");
 
         drop(worker);
 
         assert_eq!(count(), 1, "the part file is still there");
+    }
+
+    #[test]
+    fn waiting_jobs_can_be_cancelled_one_by_one_or_with_all_others() {
+        let dir = folder_with(&["b.mp4", "c.mp4", "d.mp4"]);
+        long_clip(dir.path(), "a.mp4");
+        let mut worker = worker();
+        let ids = compress_all(&worker, dir.path(), &["a.mp4", "b.mp4", "c.mp4", "d.mp4"]);
+        wait_for_output(&mut worker);
+        let send = |worker: &Worker, command| {
+            worker.commands.blocking_send(command).expect("accepted");
+        };
+
+        send(&worker, Command::Cancel(ids[2]));
+        assert_eq!(outcomes(&mut worker, 1), [(ids[2], Outcome::Cancelled)]);
+        assert!(!worker.commands.is_closed());
+
+        send(&worker, Command::CancelAll);
+        let mut rest = outcomes(&mut worker, 3);
+        rest.sort_by_key(|(id, _)| ids.iter().position(|other| other == id));
+        let cancelled = |id| (id, Outcome::Cancelled);
+        assert_eq!(rest, [ids[0], ids[1], ids[3]].map(cancelled));
+        assert_eq!(fs::read_dir(dir.path()).expect("readable").count(), 4);
+        worker.stop();
     }
 
     #[test]

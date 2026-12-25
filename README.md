@@ -4,15 +4,15 @@
 
 Aplikasi terminal untuk mengompres video dan mengonversi gambar di komputer sendiri, tanpa mengunggah file ke mana pun. Ditulis dengan Rust untuk Windows, macOS, dan Linux. Video diproses oleh FFmpeg.
 
-> **Masih dikembangkan.** Saat ini medtui bisa mengompres satu video dalam satu waktu, lewat TUI atau baris perintah. Pengaturannya belum bisa diubah.
+> **Masih dikembangkan.** Saat ini medtui bisa mengompres banyak video satu per satu, lewat TUI atau baris perintah. Pengaturannya belum bisa diubah.
 
 | Fitur | Status |
 | --- | --- |
-| Kompres satu video dari baris perintah | Bisa dipakai |
+| Kompres video dari baris perintah | Bisa dipakai |
 | Jelajahi dan tandai file di TUI | Bisa dipakai |
 | Lihat ukuran, durasi, resolusi, dan codec di TUI | Bisa dipakai |
-| Kompres satu video dari TUI | Bisa dipakai |
-| Antrean banyak video | Direncanakan |
+| Kompres video dari TUI | Bisa dipakai |
+| Antrean banyak video | Bisa dipakai |
 | Konversi gambar | Direncanakan |
 
 Rencana lengkapnya ada di [daftar tiket](docs/tickets/README.md).
@@ -43,14 +43,15 @@ Untuk sistem lain, lihat [halaman unduhan FFmpeg](https://ffmpeg.org/download.ht
 medtui "liburan 4k.mp4"
 ```
 
-Tekan `Enter` untuk mulai. Tanpa nama file, medtui membuka folder saat ini: pilih video dengan panah, lalu tekan `Enter` dua kali.
+Tekan `Enter` untuk mulai. Tanpa nama file, medtui membuka folder saat ini: pilih video dengan panah, lalu tekan `Enter` dua kali. Untuk beberapa video sekaligus, tandai dulu dengan `Space`.
 
 | Tombol | Aksi |
 | --- | --- |
 | `Space` | Tandai file |
 | `f` | Tampilkan semua, gambar, atau video saja |
 | `Tab` | Pindah panel |
-| `c` | Batalkan proses |
+| `c` | Batalkan satu video |
+| `C` | Batalkan semua, dengan konfirmasi |
 | `q` | Keluar, dengan konfirmasi jika masih ada proses |
 
 ### Dari baris perintah
@@ -67,6 +68,7 @@ liburan 4k_converted.mp4
 
 Preset `fast-1080p` menghasilkan MP4 dengan video H.264 dan audio AAC. Sisi pendek video dibatasi 1080 piksel, dan video yang lebih kecil tidak diperbesar.
 
+- Beberapa file bisa ditulis sekaligus. File yang gagal tidak menghentikan file berikutnya.
 - Hasil disimpan di folder file asal. Untuk folder lain, tambahkan `--output-dir <folder>`.
 - File asal tidak pernah diubah, dan file yang sudah ada tidak ditimpa. Kalau namanya sudah dipakai, hasilnya diberi nomor.
 - `Ctrl+C` di mode ini menghentikan proses tanpa meninggalkan file setengah jadi. Kalau medtui dimatikan paksa, sisa file `.part` dihapus saat medtui dipakai lagi untuk folder itu.
@@ -87,7 +89,6 @@ Preset `fast-1080p` menghasilkan MP4 dengan video H.264 dan audio AAC. Sisi pend
 
 ### Batasan saat ini
 
-- Hanya satu video dalam satu waktu.
 - Hanya trek audio pertama yang dibawa, dan subtitle dibuang. medtui memberi peringatan jika ada yang dibuang.
 
 ## Privasi

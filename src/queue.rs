@@ -2,6 +2,7 @@
 //! Nothing here performs I/O.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -12,11 +13,11 @@ use crate::video::{job::Compressed, progress::Progress};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JobId(usize);
 
-/// What is known about a running job. Replaced as a whole, so a missed update
-/// does no harm.
+/// What is known about a job. While it runs, this is replaced as a whole, so a
+/// missed update does no harm.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct JobStatus {
-    /// Where the result will go. `None` until the source was checked.
+    /// Where the result will go. `None` until the worker reserved a name.
     pub(crate) output: Option<PathBuf>,
     /// Length of the source, if known.
     pub(crate) duration: Option<Duration>,
@@ -36,6 +37,8 @@ pub(crate) enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JobState {
+    /// Others come first.
+    Waiting,
     Running,
     /// The worker was asked to cancel and hasn't answered yet.
     Cancelling,
@@ -60,7 +63,7 @@ impl Job {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Totals {
     pub(crate) compressed: usize,
-    /// Compressed too, but the result needs a look.
+    /// Compressed too, but the result needs attention.
     pub(crate) with_warning: usize,
     pub(crate) failed: usize,
     pub(crate) cancelled: usize,
@@ -70,20 +73,47 @@ pub(crate) struct Totals {
 pub(crate) struct Queue {
     jobs: Vec<Job>,
     highlighted: usize,
+    /// The job that started last, as an index.
+    last_started: Option<usize>,
 }
 
 impl Queue {
-    /// Adds a running job and highlights it.
-    pub(crate) fn push(&mut self, source: PathBuf) -> JobId {
-        let id = JobId(self.jobs.len());
-        self.highlighted = self.jobs.len();
-        self.jobs.push(Job {
-            id,
-            source,
-            status: JobStatus::default(),
-            state: JobState::Running,
-        });
-        id
+    /// Adds a waiting job for each of `sources` and highlights the first one.
+    ///
+    /// Returns what the worker has to be asked for.
+    pub(crate) fn add(&mut self, sources: Vec<PathBuf>) -> Vec<(JobId, PathBuf)> {
+        if !sources.is_empty() {
+            self.highlighted = self.jobs.len();
+        }
+        let first = self.jobs.len();
+        self.jobs
+            .extend(sources.into_iter().enumerate().map(|(index, source)| Job {
+                id: JobId(first + index),
+                source,
+                status: JobStatus::default(),
+                state: JobState::Waiting,
+            }));
+        self.jobs[first..]
+            .iter()
+            .map(|job| (job.id, job.source.clone()))
+            .collect()
+    }
+
+    /// The worker started a job. The highlight moves along if it was on the job
+    /// before this one.
+    pub(crate) fn start(&mut self, id: JobId) {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return;
+        };
+        if self.last_started == Some(self.highlighted) {
+            self.highlighted = index;
+        }
+        self.last_started = Some(index);
+        let state = &mut self.jobs[index].state;
+        // Otherwise it was cancelled before the worker heard about that.
+        if *state == JobState::Waiting {
+            *state = JobState::Running;
+        }
     }
 
     pub(crate) fn jobs(&self) -> &[Job] {
@@ -102,16 +132,27 @@ impl Queue {
         self.jobs.iter().filter(|job| job.is_active()).count()
     }
 
+    pub(crate) fn waiting_count(&self) -> usize {
+        let waiting = |job: &&Job| job.state == JobState::Waiting;
+        self.jobs.iter().filter(waiting).count()
+    }
+
     pub(crate) fn has_active(&self) -> bool {
         self.jobs.iter().any(Job::is_active)
+    }
+
+    /// The files of every job that is waiting or running.
+    pub(crate) fn active_sources(&self) -> HashSet<&Path> {
+        let active = self.jobs.iter().filter(|job| job.is_active());
+        active.map(|job| job.source.as_path()).collect()
     }
 
     pub(crate) fn totals(&self) -> Totals {
         let mut totals = Totals::default();
         for job in &self.jobs {
             match &job.state {
-                JobState::Running | JobState::Cancelling => {}
-                JobState::Finished(Outcome::Compressed(done)) if done.shortened.is_some() => {
+                JobState::Waiting | JobState::Running | JobState::Cancelling => {}
+                JobState::Finished(Outcome::Compressed(done)) if done.needs_attention() => {
                     totals.with_warning += 1;
                 }
                 JobState::Finished(Outcome::Compressed(_)) => totals.compressed += 1,
@@ -139,7 +180,21 @@ impl Queue {
 
     /// Like [`Self::cancel_highlighted`], for the job that is running.
     pub(crate) fn cancel_running(&mut self) -> Option<JobId> {
-        self.jobs.iter_mut().find_map(cancel)
+        let running = |job: &&mut Job| job.state == JobState::Running;
+        cancel(self.jobs.iter_mut().find(running)?)
+    }
+
+    /// Marks every active job as being cancelled.
+    pub(crate) fn cancel_all(&mut self) {
+        for job in &mut self.jobs {
+            cancel(job);
+        }
+    }
+
+    pub(crate) fn set_output(&mut self, id: JobId, output: PathBuf) {
+        if let Some(job) = self.job_mut(id) {
+            job.status.output = Some(output);
+        }
     }
 
     pub(crate) fn update(&mut self, id: JobId, status: JobStatus) {
@@ -161,7 +216,7 @@ impl Queue {
 }
 
 fn cancel(job: &mut Job) -> Option<JobId> {
-    if job.state != JobState::Running {
+    if !matches!(job.state, JobState::Waiting | JobState::Running) {
         return None;
     }
     job.state = JobState::Cancelling;
@@ -173,23 +228,37 @@ mod tests {
     use super::*;
     use crate::video::job::Shortened;
 
+    /// Every job still waits.
     fn queue(sources: &[&str]) -> (Queue, Vec<JobId>) {
         let mut queue = Queue::default();
-        let ids = sources.iter().map(|&name| queue.push(name.into()));
-        let ids = ids.collect();
+        let ids = add(&mut queue, sources);
         (queue, ids)
     }
 
+    fn add(queue: &mut Queue, sources: &[&str]) -> Vec<JobId> {
+        let jobs = queue.add(sources.iter().map(Into::into).collect());
+        jobs.into_iter().map(|(id, _)| id).collect()
+    }
+
+    fn states(queue: &Queue) -> Vec<&JobState> {
+        queue.jobs().iter().map(|job| &job.state).collect()
+    }
+
     #[test]
-    fn a_new_job_is_highlighted_and_active() {
-        let (queue, _) = queue(&["a.mp4", "b.mp4"]);
-        assert_eq!(queue.highlighted(), 1);
-        assert_eq!(queue.active_count(), 2);
+    fn new_jobs_wait_and_the_first_of_them_is_highlighted() {
+        let (mut queue, _) = queue(&["a.mp4", "b.mp4"]);
+        assert_eq!(states(&queue), [&JobState::Waiting; 2]);
+        assert_eq!(queue.highlighted(), 0);
+        add(&mut queue, &["c.mp4", "d.mp4"]);
+        assert_eq!(queue.highlighted(), 2);
+        assert_eq!(queue.active_count(), 4);
+        assert_eq!(queue.waiting_count(), 4);
     }
 
     #[test]
     fn the_highlight_stays_inside_the_list() {
         let (mut queue, _) = queue(&["a.mp4", "b.mp4"]);
+        queue.move_down();
         queue.move_down();
         assert_eq!(queue.highlighted(), 1);
         queue.move_up();
@@ -199,6 +268,25 @@ mod tests {
         let mut empty = Queue::default();
         empty.move_down();
         assert_eq!(empty.highlighted(), 0);
+    }
+
+    #[test]
+    fn the_highlight_follows_the_running_job_until_it_is_moved_away() {
+        let (mut queue, ids) = queue(&["a.mp4", "b.mp4", "c.mp4", "d.mp4"]);
+        for (index, &id) in ids[..2].iter().enumerate() {
+            queue.start(id);
+            assert_eq!(queue.highlighted(), index);
+            queue.finish(id, Outcome::Cancelled);
+        }
+        queue.move_up();
+        queue.start(ids[2]);
+        assert_eq!(queue.highlighted(), 0);
+        // Back on the running job, so it is followed again.
+        queue.move_down();
+        queue.move_down();
+        queue.finish(ids[2], Outcome::Cancelled);
+        queue.start(ids[3]);
+        assert_eq!(queue.highlighted(), 3);
     }
 
     #[test]
@@ -219,20 +307,49 @@ mod tests {
     }
 
     #[test]
-    fn a_job_is_cancelled_only_once_and_only_while_it_runs() {
-        let (mut queue, ids) = queue(&["a.mp4", "b.mp4"]);
-        queue.finish(ids[1], Outcome::Failed(vec!["rusak".into()]));
+    fn a_job_is_cancelled_only_once_and_only_while_it_is_active() {
+        let (mut queue, ids) = queue(&["a.mp4", "b.mp4", "c.mp4"]);
+        queue.start(ids[1]);
+        queue.finish(ids[0], Outcome::Failed(vec!["rusak".into()]));
+        queue.move_up();
 
         assert_eq!(queue.cancel_highlighted(), None);
-        assert_eq!(queue.cancel_running(), Some(ids[0]));
-        assert_eq!(queue.jobs()[0].state, JobState::Cancelling);
-        assert!(queue.has_active(), "FFmpeg is still running");
+        // Never the one that waits, even if there is nothing else to cancel.
+        assert_eq!(queue.cancel_running(), Some(ids[1]));
         assert_eq!(queue.cancel_running(), None);
+        queue.move_down();
+        queue.move_down();
+        assert_eq!(queue.cancel_highlighted(), Some(ids[2]));
+        assert_eq!(queue.cancel_highlighted(), None);
+        assert!(queue.has_active(), "FFmpeg is still running");
+    }
+
+    #[test]
+    fn cancelling_everything_leaves_finished_jobs_alone() {
+        let (mut queue, ids) = queue(&["a.mp4", "b.mp4", "c.mp4"]);
+        queue.finish(ids[0], Outcome::Cancelled);
+        queue.start(ids[1]);
+        queue.cancel_all();
+        let finished = JobState::Finished(Outcome::Cancelled);
+        let expected = [&finished, &JobState::Cancelling, &JobState::Cancelling];
+        assert_eq!(states(&queue), expected);
+        // The worker may have started it before it heard about that.
+        queue.start(ids[2]);
+        assert_eq!(states(&queue), expected);
+    }
+
+    #[test]
+    fn finished_jobs_have_no_active_source() {
+        let (mut queue, ids) = queue(&["a.mp4", "b.mp4", "c.mp4"]);
+        queue.finish(ids[0], Outcome::Cancelled);
+        queue.start(ids[1]);
+        let expected = ["b.mp4", "c.mp4"].map(Path::new);
+        assert_eq!(queue.active_sources(), HashSet::from(expected));
     }
 
     #[test]
     fn totals_count_each_way_to_end() {
-        let (mut queue, ids) = queue(&["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"]);
+        let (mut queue, ids) = queue(&["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4", "f.mp4"]);
         let compressed = Compressed {
             output: "a_converted.mp4".into(),
             source_size: 2,
@@ -246,13 +363,18 @@ mod tests {
             }),
             ..compressed.clone()
         };
+        let grown = Compressed {
+            output_size: 3,
+            ..compressed.clone()
+        };
         queue.finish(ids[0], Outcome::Compressed(compressed));
         queue.finish(ids[4], Outcome::Compressed(shortened));
+        queue.finish(ids[5], Outcome::Compressed(grown));
         queue.finish(ids[1], Outcome::Failed(Vec::new()));
         queue.finish(ids[2], Outcome::Cancelled);
         let expected = Totals {
             compressed: 1,
-            with_warning: 1,
+            with_warning: 2,
             failed: 1,
             cancelled: 1,
         };

@@ -5,13 +5,13 @@
 | Atribut | Detail |
 | --- | --- |
 | **Nama Proyek (Working Title)** | `medtui` *(dapat disesuaikan)* |
-| **Versi Dokumen** | 1.13 |
+| **Versi Dokumen** | 1.14 |
 | **Tanggal** | 25 Desember 2026 |
 | **Bahasa & Platform** | Rust (Windows, macOS, Linux) |
 | **Tipe Aplikasi** | Terminal User Interface (TUI) + CLI Entrypoint |
 | **Status** | Draft / Blueprint Pengembangan |
 
-Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dari versi 1.9 di Lampiran I, dari versi 1.10 di Lampiran J, dari versi 1.11 di Lampiran K, dan dari versi 1.12 di Lampiran L. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
+Perubahan dari versi 1.0 ada di Lampiran A, dari versi 1.2 di Lampiran B, dari versi 1.3 di Lampiran C, dari versi 1.4 di Lampiran D, dari versi 1.5 di Lampiran E, dari versi 1.6 di Lampiran F, dari versi 1.7 di Lampiran G, dari versi 1.8 di Lampiran H, dari versi 1.9 di Lampiran I, dari versi 1.10 di Lampiran J, dari versi 1.11 di Lampiran K, dari versi 1.12 di Lampiran L, dan dari versi 1.13 di Lampiran M. Keputusan yang sudah diambil dan yang masih terbuka ada di bagian 9.
 
 ## 1. Ringkasan Eksekutif & Tujuan Produk
 
@@ -89,6 +89,7 @@ medtui --preset <nama> [--output-dir <folder>] <file1> [file2...]
 * Progress, peringatan, dan error ditulis ke `stderr`. Path hasil ditulis ke `stdout`, satu per baris.
 * Tidak pernah meminta input. Jika FFmpeg tidak ditemukan, program berhenti dengan pesan cara memasangnya dan tidak mengunduh apa pun.
 * File gambar ditolak dengan pesan bahwa mode ini hanya untuk video.
+* Dengan beberapa file, setiap job diawali baris `[2/5] nama.mp4`, dan baris terakhir berisi ringkasan, misalnya `2 berhasil, 1 peringatan, 1 gagal`. Penyebab kegagalan ditulis saat job itu gagal. Sinyal berhenti menghentikan seluruh sisa antrean.
 
 | Exit code | Arti |
 | --- | --- |
@@ -306,6 +307,8 @@ Pengguna tidak wajib menginstal FFmpeg secara manual.
 * Status job: Menunggu, Berjalan, Selesai, Gagal, Dibatalkan.
 * Job yang gagal tidak menghentikan antrean. Ringkasan akhir menampilkan jumlah berhasil dan gagal beserta penyebabnya.
 * `c` membatalkan job yang disorot di panel Queue, atau job video yang berjalan jika fokus ada di panel lain. `C` membatalkan semua job setelah konfirmasi.
+* Video bisa ditambahkan selagi antrean berjalan. File yang masih menunggu atau berjalan tidak ditambahkan dua kali.
+* Urutan job mengikuti urutan panel File: per folder, lalu nama.
 
 #### 2.5.2 Progress
 
@@ -322,7 +325,7 @@ UI menampilkan persentase, kecepatan (misalnya `2.4x`), ETA, dan ringkasan ukura
 * **Lokasi default:** folder yang sama dengan file sumber, dengan nama `<nama_asli>_converted.<ext>`. Pengguna bisa memilih folder output lain.
 * **Penulisan aman:** output ditulis ke file `.part` di folder tujuan, lalu di-*rename* setelah FFmpeg keluar dengan kode 0. File `.part` dihapus saat job gagal atau dibatalkan.
 * **Nama file sementara:** `<nama_output>.medtui-<pid>.part`, dengan PID aplikasi, agar tidak bertabrakan dengan file pengguna atau instance lain. Sebelum job dimulai, aplikasi menghapus file berpola ini di folder tujuan jika PID-nya sudah tidak berjalan.
-* **Tabrakan nama:** nama output dipesan saat job masuk antrean. Jika sudah dipakai, tambahkan nomor. Contoh: `a.png` dan `a.jpg` ke WebP menjadi `a_converted.webp` dan `a_converted_1.webp`.
+* **Tabrakan nama:** nama output dipesan saat job masuk antrean. Jika sudah dipakai, tambahkan nomor. Contoh: `a.png` dan `a.jpg` ke WebP menjadi `a_converted.webp` dan `a_converted_1.webp`. Nama yang hanya berbeda huruf besar-kecil dianggap sama, karena sebagian sistem file tidak membedakannya.
 * **File sumber** tidak pernah ditimpa atau dihapus.
 * **Hasil lebih pendek dari sumber:** FFmpeg bisa keluar dengan kode 0 walaupun file sumber terpotong. Sebelum rename, akhir trek video output dibandingkan dengan akhir trek video sumber, keduanya dihitung dari awal file. Durasi trek saja tidak cukup: MKV menghitungnya dari awal file, sedangkan MP4 dari awal trek, sehingga video yang mulai terlambat akan terlihat terpotong. Jika akhir trek salah satunya tidak diketahui, misalnya tanpa `ffprobe`, durasi container keduanya yang dibandingkan. Jika output lebih pendek lebih dari 2% **dan** lebih dari 1 detik, file tetap disimpan dan ditandai peringatan, misalnya `lebih pendek (00:03 dari 00:10), sumber mungkin rusak`. Pemeriksaan dilewati jika durasi sumber `N/A`. Kedua ambang adalah nilai awal.
 * **Hasil lebih besar dari sumber:** file tetap disimpan dan ditandai peringatan `lebih besar (+12%)`. Pengguna bisa mengubah perilaku ini menjadi "buang hasil" di konfigurasi.
@@ -473,8 +476,8 @@ Rancangan lengkap ada di [`docs/wireframe.figcraft`](docs/wireframe.figcraft). F
 * **Panel Pengaturan:** tanda `‹ ›` hanya muncul di opsi yang disorot. Nilai angka, seperti CRF dan lebar gambar, juga bisa diketik langsung. Peringatan tampil di atas baris "Mulai".
 * **Seleksi campuran:** jika video dan gambar ditandai bersamaan, baris "Atur" muncul paling atas untuk berpindah antara opsi Video dan Gambar dengan `←` / `→`. Tanda `!` di samping sebuah jenis berarti ada peringatan di sana. Satu `Enter` menjalankan semuanya.
 * **Tanda file:** hilang setelah file selesai diproses. File yang gagal atau dibatalkan tetap tertandai supaya bisa dicoba lagi.
-* **Dialog keluar:** hanya menerima `n`, `Esc`, dan `y`. Jika job selesai lebih dulu, dialog menutup sendiri.
-* **Panel Antrean:** membesar saat aktif, sementara File dan Pengaturan mengecil tanpa kehilangan pilihan atau posisi. Detail job yang disorot selalu tampil di bagian bawah panel.
+* **Dialog keluar dan batal semua:** hanya menerima `n`, `Esc`, dan `y`. Jika semua job selesai lebih dulu, dialog menutup sendiri.
+* **Panel Antrean:** membesar saat aktif, sementara File dan Pengaturan mengecil tanpa kehilangan pilihan atau posisi. Detail job yang disorot selalu tampil di bagian bawah panel. Sorotan ikut pindah ke job berikutnya selama berada di job yang berjalan, dan berhenti ikut jika pengguna memindahkannya.
 * **Status job:** selalu memakai simbol dan kata, bukan warna saja.
 * **Baris tombol:** isinya mengikuti panel yang aktif. Tombol batal disembunyikan jika tidak ada job aktif.
 * **Terminal lebar:** ruang tambahan dipakai untuk kolom dimensi dan codec. Log tampil di samping Antrean.
@@ -723,3 +726,12 @@ Pilihan lain di bawah ini memakai nilai sementara dan bisa diubah kapan saja seb
 | --- | --- |
 | 2.5.3 | Hasil yang lebih pendek dikenali dari akhir trek video, bukan durasinya, dan peringatannya memakai format waktu yang sama dengan UI |
 | 2.5.4 | Menambah tanda tahap akhir dan error fatal di log FFmpeg, serta cara menghitung batas waktu |
+
+## Lampiran M. Perubahan dari Versi 1.13
+
+| Bagian | Perubahan |
+| --- | --- |
+| 2.1.1 | Menambah format pesan untuk beberapa file dan perilaku sinyal berhenti |
+| 2.5.1 | Menambah aturan menambah video selagi antrean berjalan dan urutan job |
+| 2.5.3 | Nama output yang hanya berbeda huruf besar-kecil dianggap sama |
+| 4.1 | Dialog batal semua mengikuti dialog keluar; menambah aturan sorotan yang mengikuti job berjalan |

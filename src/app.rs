@@ -1,6 +1,6 @@
 //! UI state and the transitions caused by input and worker events.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Size;
@@ -56,8 +56,15 @@ pub(crate) struct Selection {
 pub(crate) enum Obstacle {
     NothingSelected,
     ImagesSelected,
-    SeveralVideos,
-    JobRunning,
+    /// Every selected video is already waiting or running.
+    AlreadyQueued,
+}
+
+/// What the user has to confirm. Only asked while a job is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Question {
+    Quit,
+    CancelAll,
 }
 
 /// Everything the UI needs to draw a frame.
@@ -66,8 +73,8 @@ pub(crate) struct App {
     focus: Focus,
     browser: Browser,
     queue: Queue,
-    /// Whether the user has to confirm quitting. Only while a job is active.
-    is_confirming_quit: bool,
+    /// The open dialog.
+    question: Option<Question>,
     /// Why paths on the command line were left out, until a mark changes.
     problems: Vec<String>,
     viewport: Size,
@@ -86,7 +93,7 @@ impl App {
             focus,
             browser: Browser::new(start.folder, start.marked),
             queue: Queue::default(),
-            is_confirming_quit: false,
+            question: None,
             problems: start.problems,
             viewport,
             should_quit: false,
@@ -111,8 +118,8 @@ impl App {
         &self.queue
     }
 
-    pub(crate) fn is_confirming_quit(&self) -> bool {
-        self.is_confirming_quit
+    pub(crate) fn question(&self) -> Option<Question> {
+        self.question
     }
 
     pub(crate) fn selection(&self) -> Selection {
@@ -130,18 +137,32 @@ impl App {
         selection
     }
 
-    /// The video that `Enter` in the settings would start.
-    pub(crate) fn next_video(&self) -> Result<PathBuf, Obstacle> {
-        let mut selection = self.selection();
-        if self.queue.has_active() {
-            Err(Obstacle::JobRunning)
-        } else if selection.images > 0 {
-            Err(Obstacle::ImagesSelected)
-        } else if selection.videos.len() > 1 {
-            Err(Obstacle::SeveralVideos)
-        } else {
-            selection.videos.pop().ok_or(Obstacle::NothingSelected)
+    /// The videos that `Enter` in the settings would add to the queue, in the
+    /// order of the File panel.
+    pub(crate) fn next_videos(&self) -> Result<Vec<PathBuf>, Obstacle> {
+        let Selection { mut videos, images } = self.selection();
+        if images > 0 {
+            return Err(Obstacle::ImagesSelected);
         }
+        if videos.is_empty() {
+            return Err(Obstacle::NothingSelected);
+        }
+        // Files keep their mark until they are done.
+        let queued = self.queue.active_sources();
+        videos.retain(|video| !queued.contains(video.as_path()));
+        if videos.is_empty() {
+            return Err(Obstacle::AlreadyQueued);
+        }
+        videos.sort_by_cached_key(|video| {
+            let name = video.file_name().unwrap_or_default();
+            let folder = video.parent().map(Path::to_owned);
+            (
+                folder,
+                name.to_string_lossy().to_lowercase(),
+                name.to_owned(),
+            )
+        });
+        Ok(videos)
     }
 
     pub(crate) fn problems(&self) -> &[String] {
@@ -180,6 +201,12 @@ impl App {
             worker::Event::FileInspected(file, inspected) => {
                 self.browser.file_inspected(&file, inspected);
             }
+            worker::Event::OutputsReserved(outputs) => {
+                for (id, output) in outputs {
+                    self.queue.set_output(id, output);
+                }
+            }
+            worker::Event::JobStarted(id) => self.queue.start(id),
             worker::Event::JobUpdated(id, status) => self.queue.update(id, status),
             worker::Event::JobFinished(id, outcome) => {
                 let is_done = matches!(outcome, Outcome::Compressed(_));
@@ -190,21 +217,20 @@ impl App {
                     self.browser.unmark(source);
                 }
                 // The question no longer makes sense.
-                self.is_confirming_quit &= self.queue.has_active();
+                self.question = self.question.filter(|_| self.queue.has_active());
             }
         }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<worker::Command> {
-        if self.is_confirming_quit {
-            self.handle_quit_answer(key);
-            return None;
+        if let Some(question) = self.question {
+            return self.handle_answer(question, key);
         }
         match (key.code, key.modifiers) {
             (KeyCode::Char('q'), KeyModifiers::NONE)
             | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                self.is_confirming_quit = self.queue.has_active();
-                self.should_quit = !self.is_confirming_quit;
+                self.ask(Question::Quit);
+                self.should_quit = self.question.is_none();
             }
             // The panels are hidden, so a focus change would go unnoticed.
             _ if self.is_too_small() => {}
@@ -217,6 +243,10 @@ impl App {
                     Focus::File | Focus::Settings => self.queue.cancel_running(),
                 };
                 return job.map(worker::Command::Cancel);
+            }
+            // Not every terminal reports Shift along with the capital letter.
+            (KeyCode::Char('C'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                self.ask(Question::CancelAll);
             }
             (code, KeyModifiers::NONE) => {
                 return match self.focus {
@@ -235,25 +265,35 @@ impl App {
         None
     }
 
+    /// Opens a dialog, unless there is no job it could be about.
+    fn ask(&mut self, question: Question) {
+        self.question = self.queue.has_active().then_some(question);
+    }
+
     /// Every other key is ignored, so none can reach the panels behind.
-    fn handle_quit_answer(&mut self, key: KeyEvent) {
+    fn handle_answer(&mut self, question: Question, key: KeyEvent) -> Option<worker::Command> {
         match (key.code, key.modifiers) {
-            (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => {
-                self.is_confirming_quit = false;
-            }
-            (KeyCode::Char('y'), KeyModifiers::NONE) => self.should_quit = true,
+            (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => self.question = None,
+            (KeyCode::Char('y'), KeyModifiers::NONE) => match question {
+                Question::Quit => self.should_quit = true,
+                Question::CancelAll => {
+                    self.question = None;
+                    self.queue.cancel_all();
+                    return Some(worker::Command::CancelAll);
+                }
+            },
             _ => {}
         }
+        None
     }
 
     fn handle_settings_key(&mut self, code: KeyCode) -> Option<worker::Command> {
         if code != KeyCode::Enter {
             return None;
         }
-        let source = self.next_video().ok()?;
+        let sources = self.next_videos().ok()?;
         self.focus = Focus::Queue;
-        let id = self.queue.push(source.clone());
-        Some(worker::Command::Compress { id, source })
+        Some(worker::Command::Compress(self.queue.add(sources)))
     }
 
     fn handle_queue_key(&mut self, code: KeyCode) {
@@ -490,13 +530,41 @@ mod tests {
         }
     }
 
+    /// Compresses videos of the folder. The first one is running.
+    fn compressing_all(names: &[&str]) -> (App, Vec<JobId>) {
+        let mut app = loaded(start(names, &[]));
+        let ids: Vec<_> = started(tap(&mut app, KeyCode::Enter))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        app.handle_worker_event(worker::Event::JobStarted(ids[0]));
+        (app, ids)
+    }
+
     /// Starts compressing `a.mp4`.
     fn compressing() -> (App, JobId) {
-        let mut app = loaded(start(&["a.mp4"], &[]));
-        match tap(&mut app, KeyCode::Enter) {
-            Some(worker::Command::Compress { id, .. }) => (app, id),
+        let (app, ids) = compressing_all(&["a.mp4"]);
+        (app, ids[0])
+    }
+
+    fn started(command: Option<worker::Command>) -> Vec<(JobId, PathBuf)> {
+        match command {
+            Some(worker::Command::Compress(jobs)) => jobs,
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn sources(command: Option<worker::Command>) -> Vec<PathBuf> {
+        let jobs = started(command).into_iter();
+        jobs.map(|(_, source)| source).collect()
+    }
+
+    fn files(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(|name| folder().join(name)).collect()
+    }
+
+    fn press_c(app: &mut App) -> Option<worker::Command> {
+        press(app, KeyCode::Char('C'), KeyModifiers::SHIFT)
     }
 
     fn compressed() -> Outcome {
@@ -513,45 +581,69 @@ mod tests {
     }
 
     #[test]
-    fn enter_in_the_settings_starts_the_marked_video_and_shows_the_queue() {
-        let mut app = loaded(start(&["a.mp4"], &[]));
+    fn enter_in_the_settings_starts_the_marked_videos_and_shows_the_queue() {
+        let mut app = loaded(start(&["c.mp4", "B.mp4", "a.mp4"], &[]));
         let command = tap(&mut app, KeyCode::Enter);
-        let Some(worker::Command::Compress { source, .. }) = command else {
-            panic!("unexpected {command:?}");
-        };
-        assert_eq!(source, folder().join("a.mp4"));
+        // In the order of the File panel.
+        assert_eq!(sources(command), files(&["a.mp4", "B.mp4", "c.mp4"]));
         assert_eq!(app.focus(), Focus::Queue);
-        assert!(app.queue().has_active());
-        assert_eq!(app.browser().marked_count(), 1);
+        assert_eq!(app.queue().waiting_count(), 3);
+        assert_eq!(app.browser().marked_count(), 3);
     }
 
     #[test]
     fn the_highlighted_file_counts_only_without_marks() {
         let mut app = app();
-        assert_eq!(app.next_video(), Err(Obstacle::NothingSelected));
+        assert_eq!(app.next_videos(), Err(Obstacle::NothingSelected));
         tap(&mut app, KeyCode::Down);
-        assert_eq!(app.next_video(), Ok(folder().join("a.mp4")));
+        assert_eq!(app.next_videos(), Ok(files(&["a.mp4"])));
         // Onto the image, which is highlighted but not marked.
         tap(&mut app, KeyCode::Char(' '));
         tap(&mut app, KeyCode::Down);
-        assert_eq!(app.next_video(), Ok(folder().join("a.mp4")));
+        assert_eq!(app.next_videos(), Ok(files(&["a.mp4"])));
         tap(&mut app, KeyCode::Char(' '));
-        assert_eq!(app.next_video(), Err(Obstacle::ImagesSelected));
+        assert_eq!(app.next_videos(), Err(Obstacle::ImagesSelected));
     }
 
     #[test]
-    fn enter_does_nothing_while_something_is_in_the_way() {
-        let several = loaded(start(&["a.mp4", "c.mp4"], &[]));
-        assert_eq!(several.next_video(), Err(Obstacle::SeveralVideos));
-        let (mut running, _) = compressing();
-        press(&mut running, KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert_eq!(running.next_video(), Err(Obstacle::JobRunning));
+    fn a_running_queue_takes_more_videos_but_none_twice() {
+        let mut app = App::new(MIN_SIZE, start(&["a.mp4"], &[]));
+        app.open_start_folder();
+        let videos = listing(folder(), &["a.mp4", "b.mp4"]);
+        app.handle_worker_event(worker::Event::FolderOpened(videos));
+        tap(&mut app, KeyCode::Enter);
+        tap(&mut app, KeyCode::BackTab);
+        assert_eq!(app.next_videos(), Err(Obstacle::AlreadyQueued));
+        assert_eq!(tap(&mut app, KeyCode::Enter), None);
+        assert_eq!(app.focus(), Focus::Settings);
 
-        for mut app in [several, running] {
-            assert_eq!(app.focus(), Focus::Settings);
-            assert_eq!(tap(&mut app, KeyCode::Enter), None);
-            assert_eq!(app.focus(), Focus::Settings);
-        }
+        tap(&mut app, KeyCode::BackTab);
+        tap(&mut app, KeyCode::Down);
+        tap(&mut app, KeyCode::Char(' '));
+        tap(&mut app, KeyCode::Enter);
+        assert_eq!(app.browser().marked_count(), 2);
+        assert_eq!(sources(tap(&mut app, KeyCode::Enter)), files(&["b.mp4"]));
+        assert_eq!(app.queue().active_count(), 2);
+    }
+
+    #[test]
+    fn a_file_that_failed_can_be_tried_again() {
+        let (mut app, id) = compressing();
+        finish(&mut app, id, Outcome::Failed(vec!["rusak".into()]));
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(sources(tap(&mut app, KeyCode::Enter)), files(&["a.mp4"]));
+    }
+
+    #[test]
+    fn waiting_jobs_learn_where_their_result_goes() {
+        let (mut app, ids) = compressing_all(&["a.mp4", "b.mp4"]);
+        let output = folder().join("b_converted.mp4");
+        app.handle_worker_event(worker::Event::OutputsReserved(vec![(
+            ids[1],
+            output.clone(),
+        )]));
+        assert_eq!(app.queue().jobs()[1].status.output, Some(output));
+        assert_eq!(app.queue().jobs()[1].state, JobState::Waiting);
     }
 
     #[test]
@@ -583,16 +675,55 @@ mod tests {
 
     #[test]
     fn in_the_queue_c_means_the_highlighted_job() {
-        let (mut app, first) = compressing();
-        finish(&mut app, first, Outcome::Cancelled);
-        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert!(tap(&mut app, KeyCode::Enter).is_some());
-
-        tap(&mut app, KeyCode::Up);
-        assert_eq!(tap(&mut app, KeyCode::Char('c')), None);
+        let (mut app, ids) = compressing_all(&["a.mp4", "b.mp4", "c.mp4"]);
         tap(&mut app, KeyCode::Down);
-        assert!(tap(&mut app, KeyCode::Char('c')).is_some());
-        assert_eq!(app.queue().jobs()[1].state, JobState::Cancelling);
+        let cancel = |id| Some(worker::Command::Cancel(id));
+        assert_eq!(tap(&mut app, KeyCode::Char('c')), cancel(ids[1]));
+        // From here it means the one that is running.
+        tap(&mut app, KeyCode::Tab);
+        assert_eq!(tap(&mut app, KeyCode::Char('c')), cancel(ids[0]));
+        assert_eq!(app.queue().jobs()[2].state, JobState::Waiting);
+    }
+
+    #[test]
+    fn cancelling_everything_needs_a_yes() {
+        for tabs in 0..3 {
+            for safe in [KeyCode::Char('n'), KeyCode::Esc] {
+                let (mut app, _) = compressing_all(&["a.mp4", "b.mp4"]);
+                for _ in 0..tabs {
+                    tap(&mut app, KeyCode::Tab);
+                }
+                assert_eq!(press_c(&mut app), None);
+                assert_eq!(app.question(), Some(Question::CancelAll));
+                assert_eq!(tap(&mut app, safe), None);
+                assert_eq!(app.question(), None);
+                assert_eq!(app.queue().waiting_count(), 1);
+
+                press_c(&mut app);
+                let command = tap(&mut app, KeyCode::Char('y'));
+                assert_eq!(command, Some(worker::Command::CancelAll));
+                assert_eq!(app.question(), None);
+                assert!(!app.should_quit());
+                assert_eq!(app.queue().waiting_count(), 0);
+                assert!(app.queue().has_active(), "the worker has yet to answer");
+            }
+        }
+    }
+
+    // Some terminals report only the character.
+    #[test]
+    fn a_capital_c_works_without_the_shift_modifier() {
+        let (mut app, _) = compressing();
+        tap(&mut app, KeyCode::Char('C'));
+        assert_eq!(app.question(), Some(Question::CancelAll));
+    }
+
+    #[test]
+    fn there_is_nothing_to_ask_without_an_active_job() {
+        let (mut app, id) = compressing();
+        finish(&mut app, id, Outcome::Cancelled);
+        press_c(&mut app);
+        assert_eq!(app.question(), None);
     }
 
     #[test]
@@ -602,9 +733,9 @@ mod tests {
             for safe in [KeyCode::Char('n'), KeyCode::Esc] {
                 let (mut app, _) = compressing();
                 press(&mut app, code, modifiers);
-                assert!(app.is_confirming_quit() && !app.should_quit());
+                assert!(app.question() == Some(Question::Quit) && !app.should_quit());
                 assert_eq!(tap(&mut app, safe), None);
-                assert!(!app.is_confirming_quit() && !app.should_quit());
+                assert!(app.question().is_none() && !app.should_quit());
                 assert!(app.queue().has_active());
             }
             let (mut app, _) = compressing();
@@ -621,19 +752,23 @@ mod tests {
         for code in [KeyCode::Char('c'), KeyCode::Tab, KeyCode::Enter] {
             assert_eq!(tap(&mut app, code), None, "{code:?}");
         }
-        assert!(app.is_confirming_quit() && !app.should_quit());
+        assert!(app.question() == Some(Question::Quit) && !app.should_quit());
         assert_eq!(app.focus(), Focus::Queue);
         assert_eq!(app.queue().jobs()[0].state, JobState::Running);
     }
 
     #[test]
-    fn the_quit_dialog_closes_when_the_job_ends() {
-        let (mut app, id) = compressing();
-        tap(&mut app, KeyCode::Char('q'));
-        finish(&mut app, id, compressed());
-        assert!(!app.is_confirming_quit() && !app.should_quit());
-        tap(&mut app, KeyCode::Char('q'));
-        assert!(app.should_quit());
+    fn a_dialog_closes_when_the_last_job_ends() {
+        for key in ['q', 'C'] {
+            let (mut app, ids) = compressing_all(&["a.mp4", "b.mp4"]);
+            tap(&mut app, KeyCode::Char(key));
+            finish(&mut app, ids[0], compressed());
+            assert!(app.question().is_some());
+            finish(&mut app, ids[1], compressed());
+            assert!(app.question().is_none() && !app.should_quit());
+            tap(&mut app, KeyCode::Char('q'));
+            assert!(app.should_quit());
+        }
     }
 
     #[test]
@@ -642,7 +777,7 @@ mod tests {
         app.set_viewport(Size::new(60, 12));
         assert_eq!(tap(&mut app, KeyCode::Char('c')), None);
         tap(&mut app, KeyCode::Char('q'));
-        assert!(app.is_confirming_quit() && !app.should_quit());
+        assert!(app.question() == Some(Question::Quit) && !app.should_quit());
     }
 
     #[test]

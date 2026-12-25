@@ -1,9 +1,10 @@
-//! Compresses a video without opening the TUI.
+//! Compresses videos without opening the TUI.
 //!
-//! Only the path of the result goes to stdout. Everything else goes to stderr,
+//! Only the paths of the results go to stdout. Everything else goes to stderr,
 //! through [`Messages`], so that a terminal can't keep FFmpeg from being stopped.
 
 use std::{
+    env,
     io::{self, IsTerminal, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
@@ -11,18 +12,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, ensure};
-use tokio::runtime;
+use anyhow::Context;
+use tokio::runtime::{self, Runtime};
 
 use crate::{
     format,
     media::MediaKind,
     messages::Messages,
+    queue::Totals,
     stop::{StopReason, StopRequests},
+    text,
     video::{
         self,
-        job::{Job, Shortened},
+        job::{Compressed, Job, Shortened, reserve_output},
+        output::{OutputName, ReservedNames},
         progress::Progress,
+        tools::Tools,
     },
 };
 
@@ -30,69 +35,135 @@ use crate::{
 /// ends the process five seconds after its terminal was closed.
 const LAST_MESSAGE_LIMIT: Duration = Duration::from_secs(1);
 
-/// Compresses `file` with the Fast 1080p preset and prints the result's path.
+/// Compresses `files` one after another with the Fast 1080p preset, and prints
+/// the path of each result.
 ///
-/// The result is saved next to the source, or in `output_dir` if given.
+/// Each result is saved next to its source, or in `output_dir` if given. A file
+/// that fails doesn't keep the others from being compressed.
 ///
-/// Returns the exit code for the process, which isn't zero if a signal stopped
-/// the job. Must be called from the main thread, because FFmpeg is killed when
-/// the calling thread ends.
+/// Returns the exit code for the process, which isn't zero if a job failed or a
+/// signal stopped the batch. Must be called from the main thread, because FFmpeg
+/// is killed when the calling thread ends.
 ///
 /// # Errors
 ///
-/// Fails if `file` isn't a readable video, if FFmpeg is missing or fails, or if
-/// the result can't be saved. No partial output is left behind.
-pub fn compress(file: &Path, output_dir: Option<&Path>) -> anyhow::Result<ExitCode> {
+/// Fails if FFmpeg is missing or if stdout can't be written to. No partial output
+/// is left behind.
+pub fn compress(files: &[PathBuf], output_dir: Option<&Path>) -> anyhow::Result<ExitCode> {
     #[cfg(target_os = "macos")]
     crate::process::kill_orphans();
 
+    // Every job would fail for this same reason.
+    Tools::find(&env::var_os("PATH").unwrap_or_default())?;
     let runtime = runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("runtime tidak bisa dimulai")?;
-    let messages = Messages::to_stderr().context("thread pesan tidak bisa dimulai")?;
-    let result = runtime.block_on(convert(file, output_dir, &messages));
+    let stop = {
+        let _context = runtime.enter();
+        StopRequests::listen().context("sinyal tidak bisa dipantau")?
+    };
+    let result = compress_all(&runtime, stop, files, output_dir);
     // Whatever still waits for a slow disk no longer matters.
     runtime.shutdown_background();
-    let result = match result {
-        Ok(ControlFlow::Continue(result)) => result,
-        Ok(ControlFlow::Break(reason)) => {
-            // FFmpeg and the part file are gone, so only this message is at stake.
-            messages.offer(format!("Dihentikan: {}\n", file.display()));
-            messages.finish_within(LAST_MESSAGE_LIMIT);
-            return Ok(reason.exit_code());
-        }
-        Err(error) => {
-            // The caller prints the error, which has to come last.
-            messages.finish();
-            return Err(error.context(file.display().to_string()));
-        }
-    };
-    messages.finish();
-
-    // Written as raw bytes: the path may not be valid Unicode.
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(result.as_os_str().as_encoded_bytes())?;
-    stdout.write_all(b"\n")?;
-    stdout.flush()?;
-    Ok(ExitCode::SUCCESS)
+    result
 }
 
-/// Returns the path of the result, or why the job was stopped.
+fn compress_all(
+    runtime: &Runtime,
+    mut stop: StopRequests,
+    files: &[PathBuf],
+    output_dir: Option<&Path>,
+) -> anyhow::Result<ExitCode> {
+    let names = ReservedNames::default();
+    let jobs: Vec<_> = files
+        .iter()
+        .map(|file| {
+            // Images are refused, so they must not take a name from a video.
+            let output = (!is_image(file)).then(|| reserve_output(&names, file, output_dir));
+            (file, output)
+        })
+        .collect();
+
+    let mut totals = Totals::default();
+    for (index, (file, output)) in jobs.into_iter().enumerate() {
+        let messages = Messages::to_stderr().context("thread pesan tidak bisa dimulai")?;
+        let name = text::sanitize(&file.to_string_lossy()).into_owned();
+        if files.len() > 1 {
+            messages.offer(format!("[{}/{}] {name}\n", index + 1, files.len()));
+        }
+        match runtime.block_on(convert(file, output, &mut stop, &messages)) {
+            Ok(ControlFlow::Continue(result)) => {
+                if result.needs_attention() {
+                    totals.with_warning += 1;
+                } else {
+                    totals.compressed += 1;
+                }
+                // Nothing runs between two jobs, so this may wait for a terminal.
+                messages.finish();
+                print_path(&result.output)?;
+            }
+            Ok(ControlFlow::Break(reason)) => {
+                // FFmpeg and the part file are gone, so only this message is at stake.
+                messages.offer(format!("Dihentikan: {name}\n"));
+                messages.finish_within(LAST_MESSAGE_LIMIT);
+                return Ok(reason.exit_code());
+            }
+            Err(error) => {
+                totals.failed += 1;
+                messages.send(format!("Gagal: {name}: {error:#}\n"));
+                messages.finish();
+            }
+        }
+    }
+
+    if files.len() > 1 {
+        // Unlike `eprintln!`, this doesn't panic if the terminal is gone.
+        let _ = writeln!(io::stderr(), "{}", summary(&totals));
+    }
+    Ok(if totals.failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// Written as raw bytes: the path may not be valid Unicode.
+fn print_path(path: &Path) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(path.as_os_str().as_encoded_bytes())?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
+}
+
+/// How many jobs ended in each way, such as `2 berhasil, 1 gagal`.
+fn summary(totals: &Totals) -> String {
+    let counts = [
+        (totals.compressed, "berhasil"),
+        (totals.with_warning, "peringatan"),
+        (totals.failed, "gagal"),
+    ];
+    let counts: Vec<_> = counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, result)| format!("{count} {result}"))
+        .collect();
+    counts.join(", ")
+}
+
+/// Returns the result, or why the job was stopped. Without a name for its
+/// `output`, the file is refused because it is an image.
 async fn convert(
     file: &Path,
-    output_dir: Option<&Path>,
+    output: Option<OutputName>,
+    stop: &mut StopRequests,
     messages: &Messages,
-) -> anyhow::Result<ControlFlow<StopReason, PathBuf>> {
-    let mut stop = StopRequests::listen().context("sinyal tidak bisa dipantau")?;
-    ensure!(
-        !is_image(file),
-        "ini file gambar, sedangkan --preset hanya untuk video"
-    );
+) -> anyhow::Result<ControlFlow<StopReason, Compressed>> {
+    let output = output.context("ini file gambar, sedangkan --preset hanya untuk video")?;
     let job = tokio::select! {
         biased;
         reason = stop.recv() => return Ok(ControlFlow::Break(reason)),
-        job = Job::prepare(file, output_dir) => job?,
+        job = Job::prepare(file, output) => job?,
     };
     if let Some(warning) = job.dropped_tracks() {
         messages.offer(format!("! {warning}\n"));
@@ -118,11 +189,11 @@ async fn convert(
             return Err(error);
         }
     };
+    let change = format::change(result.source_size, result.output_size);
     let mut message = format!(
-        "{clear_line}Selesai: {} → {} ({})\n",
+        "{clear_line}Selesai: {} → {} ({change})\n",
         format::size(result.source_size),
         format::size(result.output_size),
-        format::change(result.source_size, result.output_size)
     );
     if let Some(Shortened { output, source }) = result.shortened {
         message += &format!(
@@ -131,8 +202,11 @@ async fn convert(
             format::clock(source)
         );
     }
+    if result.has_grown() {
+        message += &format!("! lebih besar ({change})\n");
+    }
     messages.send(message);
-    Ok(ControlFlow::Continue(result.output))
+    Ok(ControlFlow::Continue(result))
 }
 
 fn is_image(file: &Path) -> bool {
@@ -256,6 +330,18 @@ mod tests {
             "00:52 diproses  12 MB  2,0×"
         );
         assert_eq!(progress_line(&Progress::default(), None), "menyiapkan");
+    }
+
+    #[test]
+    fn the_summary_leaves_out_what_did_not_happen() {
+        let mut totals = Totals {
+            compressed: 2,
+            failed: 1,
+            ..Totals::default()
+        };
+        assert_eq!(summary(&totals), "2 berhasil, 1 gagal");
+        totals.with_warning = 3;
+        assert_eq!(summary(&totals), "2 berhasil, 3 peringatan, 1 gagal");
     }
 
     #[test]

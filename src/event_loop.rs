@@ -66,8 +66,8 @@ where
     Ok(())
 }
 
-/// Never blocks. The app has one request of each kind pending at most, so there
-/// is room.
+/// Never blocks. A key press causes one command at most, however many jobs it is
+/// about, and the worker takes them much faster than anyone types.
 fn send(commands: &mpsc::Sender<Command>, command: Option<Command>) -> anyhow::Result<()> {
     if let Some(command) = command {
         commands
