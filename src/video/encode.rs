@@ -275,7 +275,9 @@ mod tests {
         assert!(status.expect("mkfifo starts").success());
         let (over, is_over) = mpsc::channel::<()>();
         let pipe = source.clone();
-        let writer = thread::spawn(move || {
+        // Never joined: if FFmpeg ends before it opens the pipe, this thread waits
+        // forever, and the test has to fail instead.
+        thread::spawn(move || {
             let mut pipe = fs::File::create(pipe).expect("opens");
             pipe.write_all(&video[..video.len() / 2]).expect("written");
             // Resolves when the test drops the other end.
@@ -289,7 +291,6 @@ mod tests {
         let (result, reports) = run(&tools(), &source, &limits);
 
         drop(over);
-        writer.join().expect("no panic");
         let error = result.expect_err("it never got the whole video");
         assert_eq!(error.to_string(), "macet selama 3 detik, jadi dihentikan");
         let last = reports.last().expect("reported").out_time;

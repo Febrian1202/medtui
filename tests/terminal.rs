@@ -9,7 +9,9 @@ mod common;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use common::session::Session;
@@ -296,4 +298,26 @@ fn every_key_press_counts_in_a_folder_of_1000_files() {
     session.wait_for_all(&["▸[ ] f0600.mp4"]);
     session.send(&"j".repeat(1000));
     session.wait_for_all(&["▸[ ] f0999.mp4"]);
+}
+
+// The next two are about `Session` itself. A test that can't fail in time
+// blocks CI until the job is cancelled, and then nobody sees the reason.
+
+#[test]
+fn output_is_still_read_after_a_wait_timed_out() {
+    let mut session = Session::spawn("sh", &["-c", "read x; echo lanjut; sleep 100"]);
+    let waiting = AssertUnwindSafe(|| {
+        session.wait_within(Duration::from_millis(100), "nothing", |_| false);
+    });
+    assert!(catch_unwind(waiting).is_err());
+
+    session.send("\n");
+    session.wait_for_all(&["lanjut"]);
+}
+
+#[test]
+fn keys_that_nobody_reads_do_not_block_the_test() {
+    let mut session = Session::spawn("sh", &["-c", "stty raw -echo; echo siap; sleep 100"]);
+    session.wait_for_all(&["siap"]);
+    session.send(&"j".repeat(1_000_000));
 }
